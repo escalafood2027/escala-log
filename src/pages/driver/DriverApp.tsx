@@ -14,6 +14,7 @@ import { ext, RiskBadge } from '../shared'
 import { ACTIVE, FLOW, NEXT_ACTION, STATUS_LABEL, VEHICLE_LABEL, brl, km, dateTime, startOfDay, startOfWeek, startOfMonth, routeKm } from '../../lib/utils'
 import type { Delivery, Driver, Occurrence } from '../../lib/types'
 import DriverAuth from './DriverAuth'
+import DeleteAccount from '../../components/DeleteAccount'
 import { isDemo } from '../../lib/supabase'
 import { registerPushNotifications, watchDriverPosition } from '../../lib/native'
 
@@ -636,6 +637,7 @@ function Profile({ driver }: { driver: Driver }) {
         )}
       </div>
       <Button variant="outline" className="w-full" onClick={() => act(logout('driver'))}><LogOut size={16} /> Sair</Button>
+      <DeleteAccount role="driver" />
     </div>
   )
 }

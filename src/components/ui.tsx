@@ -123,6 +123,19 @@ export function DemoHint({ children }: { children: ReactNode }) {
   return <div className="rounded-xl border border-dashed border-brand-200 bg-brand-50 px-3 py-2 text-xs text-brand-700">{children}</div>
 }
 
+/** Link discreto para a política de privacidade pública (/privacidade). */
+export function PrivacyLink({ className = '' }: { className?: string }) {
+  return (
+    <p className={`text-center text-xs text-neutral-400 ${className}`}>
+      Ao usar o Escala Log, você concorda com a nossa{' '}
+      <Link to="/privacidade" className="font-medium text-brand-600 hover:text-brand-500">
+        política de privacidade
+      </Link>
+      .
+    </p>
+  )
+}
+
 /** Executa uma ação assíncrona e mostra o erro, se houver (botões de "disparar e esquecer"). */
 export function act(p: Promise<unknown>) {
   p.catch((e: Error) => alert(e.message))

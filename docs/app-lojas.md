@@ -72,12 +72,44 @@ exigem justificativa:
   plano na sequência, com o vídeo pronto.
 
 ### 4. Exigências das lojas (conteúdo)
-- **Política de privacidade pública** (URL acessível): o que é coletado
-  (localização do entregador online, dados de cadastro, entregas),
-  para quê, e como excluir. Obrigatória nas duas lojas.
-- **Exclusão de conta dentro do app** (Apple exige; Google também pede
-  caminho de exclusão): tela/botão para o usuário apagar a própria
-  conta e os dados. Ainda precisa ser construída.
+- **Política de privacidade pública: PRONTA no código** — página
+  `/privacidade` (sem login, pt-BR, LGPD): o que é coletado (cadastro
+  de entregador/loja/admin, documentos, localização só online e com
+  consentimento, dados de entregas/cliente final, token de push),
+  finalidades, compartilhamento (Supabase, envolvidos na entrega,
+  WhatsApp, mapas, IA opcional, APNs/FCM), retenção, direitos e como
+  excluir a conta. Linkada na tela de entrada, nos logins/cadastros,
+  no rodapé da landing e no perfil/relatório. **Falta só:**
+  1. Preencher o contato em `src/pages/Privacidade.tsx`
+     (`CONTATO_PRIVACIDADE` — hoje é o marcador
+     `[A DEFINIR: e-mail de contato do responsável pelos dados]`;
+     nenhum CNPJ/endereço/e-mail foi inventado);
+  2. Publicar o site e usar a URL pública
+     (`https://SEU-DOMINIO/privacidade`) nas fichas das duas lojas.
+- **Exclusão de conta dentro do app: PRONTA no código** — entregador
+  em Perfil → "Excluir minha conta", estabelecimento em Relatório (e
+  na tela de cadastro em análise). Confirmação forte: digitar
+  `EXCLUIR` + senha atual. Por trás: Edge Function
+  `supabase/functions/delete-account` valida o JWT da sessão e a
+  senha (o id nunca vem do cliente), chama a RPC
+  `prepare_account_deletion` (migration
+  `supabase/migrations/0003_account_deletion.sql`, executável só pela
+  service role) que bloqueia operação em andamento (corrida/entrega
+  ativa, saldo na carteira, repasse aguardando), anonimiza o
+  histórico retido (entregas concluídas e valores financeiros sem
+  vínculo nem dados pessoais; dados do cliente final removidos na
+  exclusão da loja), apaga documentos/foto do Storage e o usuário do
+  Supabase Auth. Conta admin não se autoexclui pelo app. **Falta só
+  ativar no Supabase do Pedro:**
+  1. Rodar a migration `0003_account_deletion.sql` no SQL Editor
+     (depois das 0001 e 0002);
+  2. `supabase functions deploy delete-account` (ou colar o código em
+     Edge Functions no Dashboard; secrets `SUPABASE_URL`,
+     `SUPABASE_ANON_KEY` e `SUPABASE_SERVICE_ROLE_KEY` já são
+     injetados pelo Supabase — nada novo para configurar e nenhuma
+     chave secreta vai para o front);
+  3. Testar com uma conta descartável (entregador e loja) antes de
+     enviar para revisão.
 - Ficha da loja: descrição, capturas de tela (celular; no iOS também
   iPad se for liberado), ícone 512×512 (já gerado), categoria
   (ex.: Negócios/Comida e bebida), classificação etária e formulário
@@ -100,7 +132,9 @@ exigem justificativa:
 
 1. Criar as contas Apple (US$ 99/ano) e Google Play (US$ 25) e começar o
    teste fechado do Google (12 testadores / 14 dias) o quanto antes.
-2. Publicar a política de privacidade e construir a exclusão de conta.
+2. Preencher o contato da política de privacidade, publicar o site
+   (URL `/privacidade` para as fichas) e ativar a exclusão de conta
+   no Supabase (migration 0003 + deploy da função `delete-account`).
 3. Configurar Firebase (Android) e APNs (iOS) + envio de push no servidor.
 4. Gerar os pacotes, testar em aparelho real (login, ficar online,
    receber oferta, GPS) e enviar para revisão.

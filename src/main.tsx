@@ -4,6 +4,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import './index.css'
 import Landing from './pages/Landing'
 import Entrar from './pages/Entrar'
+import Privacidade from './pages/Privacidade'
 import Tracking from './pages/Tracking'
 import DriverApp from './pages/driver/DriverApp'
 import BusinessApp from './pages/business/BusinessApp'
@@ -21,6 +22,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       <Routes>
         <Route path="/" element={<Landing />} />
         <Route path="/entrar" element={<Entrar />} />
+        <Route path="/privacidade" element={<Privacidade />} />
         <Route path="/rastreio/:token" element={<Tracking />} />
         <Route path="/entregador/*" element={<DriverApp />} />
         <Route path="/estabelecimento/*" element={<BusinessApp />} />

@@ -482,6 +482,40 @@ export const remote = {
     await loadSession(null)
   },
 
+  /**
+   * Exclui a própria conta (Edge Function delete-account): o servidor
+   * valida o JWT da sessão + a senha, anonimiza o histórico retido,
+   * apaga arquivos e o usuário do Auth. Nenhum id é enviado — a conta
+   * excluída é sempre a da sessão. Ver supabase/migrations/0003.
+   */
+  async deleteAccount(password: string) {
+    const { data, error } = await sb().functions.invoke('delete-account', {
+      body: { password, confirmation: 'EXCLUIR' },
+    })
+    if (error) {
+      // FunctionsHttpError: a mensagem útil vem no corpo JSON da resposta.
+      let msg = ''
+      try {
+        const ctx = (error as { context?: Response }).context
+        if (ctx) msg = ((await ctx.clone().json()) as Row)?.error ?? ''
+      } catch {
+        /* mantém a mensagem genérica abaixo */
+      }
+      if (!msg && /failed to send|not found|404/i.test(error.message ?? ''))
+        msg = 'Exclusão indisponível no momento (serviço não publicado). Tente mais tarde.'
+      throw new Error(msg || friendly(error.message))
+    }
+    if (!data?.deleted) throw new Error('Não foi possível excluir a conta agora. Tente de novo.')
+    lastUid = null
+    try {
+      localStorage.removeItem('escalalog:push-token')
+    } catch {
+      /* ignore */
+    }
+    await sb().auth.signOut({ scope: 'local' }).catch(() => {})
+    await loadSession(null)
+  },
+
   async registerDriver(d: Omit<Driver, 'id' | 'status' | 'isOnline' | 'ratingAvg' | 'ratingCount' | 'createdAt'>) {
     const data = check(
       await sb().auth.signUp({

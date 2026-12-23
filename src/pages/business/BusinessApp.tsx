@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { Plus, List, ChartBar, LogOut, MapPin, Copy, Check, Hourglass, Bike, Star, Package, Search, MessageCircle } from 'lucide-react'
-import { Logo, Button, Field, ErrorText, DemoHint, StatusBadge, Stat, Empty, act, Loading } from '../../components/ui'
+import { Logo, Button, Field, ErrorText, DemoHint, StatusBadge, Stat, Empty, act, Loading, PrivacyLink } from '../../components/ui'
 import MapView, { type Pin } from '../../components/MapView'
 import { useDb, useSession, loginBusiness, registerBusiness, createDelivery, cancelDelivery, logout, quote, getSecurityCode, parseOrderMessage } from '../../lib/store'
 import { trackingUrl } from '../../lib/logistics'
+import DeleteAccount from '../../components/DeleteAccount'
 import { deadlineOf, etaText, ext, isAtRisk, RiskBadge, StageTimeline } from '../shared'
 import { isDemo } from '../../lib/supabase'
 import { brl, km, dateTime, time, geocode, routeKm, startOfDay, startOfMonth, ACTIVE, VEHICLE_LABEL } from '../../lib/utils'
@@ -34,6 +35,7 @@ export default function BusinessApp() {
             <p className="mt-2 text-neutral-500">Assim que aprovarmos seu estabelecimento, você poderá solicitar entregas.</p>
             {isDemo && <p className="mt-4 text-xs text-neutral-400">Demo: aprove em /admin → Estabelecimentos.</p>}
             <Button variant="outline" className="mt-8" onClick={() => act(logout('business'))}><LogOut size={16} /> Sair</Button>
+            <div className="mt-4 w-full max-w-sm text-left"><DeleteAccount role="business" /></div>
           </div>
         ) : (
           <Routes>
@@ -121,6 +123,7 @@ function BusinessAuth() {
             <Button className="w-full" size="lg" disabled={busy}>{busy ? 'Localizando endereço…' : 'Criar conta'}</Button>
           </form>
         )}
+        <PrivacyLink className="pt-6" />
       </div>
     </div>
   )
@@ -453,6 +456,7 @@ function Report({ biz }: { biz: Business }) {
         ))}
       </div>
       <Button variant="outline" className="w-full" onClick={() => act(logout('business'))}><LogOut size={16} /> Sair</Button>
+      <DeleteAccount role="business" />
     </div>
   )
 }

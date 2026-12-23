@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Camera, Upload, Check, FileText } from 'lucide-react'
-import { Logo, Button, Field, ErrorText, DemoHint } from '../../components/ui'
+import { Logo, Button, Field, ErrorText, DemoHint, PrivacyLink } from '../../components/ui'
 import { loginDriver, registerDriver } from '../../lib/store'
 import { fileToDataUrl } from '../../lib/utils'
 import { isDemo } from '../../lib/supabase'
@@ -37,6 +37,7 @@ export default function DriverAuth() {
           ))}
         </div>
         {mode === 'login' ? <Login /> : <Signup />}
+        <PrivacyLink className="py-6" />
       </div>
     </div>
   )

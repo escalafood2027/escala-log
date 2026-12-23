@@ -233,6 +233,7 @@ export default function Landing() {
           <Logo size="sm" />
           <span>Conectando negócios. Movimentando entregas.</span>
           <div className="flex gap-4">
+            <Link to="/privacidade" className="hover:text-ink">Privacidade</Link>
             <Link to="/admin" className="hover:text-ink">Admin</Link>
             <a href="#contato" className="hover:text-ink">Suporte</a>
           </div>

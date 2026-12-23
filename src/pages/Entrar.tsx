@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import { Bike, Store, LayoutDashboard, ArrowRight } from 'lucide-react'
-import { Logo, Loading } from '../components/ui'
+import { Logo, Loading, PrivacyLink } from '../components/ui'
 import { useSession } from '../lib/store'
 
 const OPTIONS = [
@@ -43,6 +43,7 @@ export default function Entrar() {
             </Link>
           ))}
         </div>
+        <PrivacyLink className="mt-6" />
       </div>
     </div>
   )

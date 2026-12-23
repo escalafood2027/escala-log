@@ -420,6 +420,94 @@ export async function logout(role: 'driver' | 'business' | 'admin') {
   setSession(s)
 }
 
+/**
+ * Exclui a própria conta (entregador ou estabelecimento).
+ * Produção: Edge Function delete-account (JWT + senha; anonimiza o
+ * histórico retido e apaga cadastro/arquivos/Auth — migration 0003).
+ * Demo: espelha as mesmas regras no banco local.
+ */
+export async function deleteAccount(role: 'driver' | 'business', password: string) {
+  if (R) return R.deleteAccount(password)
+  const cur = fresh()
+  if (role === 'driver') {
+    const driver = cur.drivers.find((x) => x.id === session.driverId)
+    if (!driver) throw new Error('Conta não encontrada')
+    if (driver.password !== password) throw new Error('Senha incorreta. A conta não foi excluída.')
+    if (cur.deliveries.some((d) => d.driverId === driver.id && !['delivered', 'canceled'].includes(d.status)))
+      throw new Error('Você tem uma corrida em andamento. Conclua ou aguarde o cancelamento antes de excluir a conta.')
+    if (cur.payouts.some((p) => p.driverId === driver.id && p.status === 'requested'))
+      throw new Error('Você tem um repasse Pix aguardando processamento. Aguarde a conclusão antes de excluir a conta.')
+    const balance = cur.wallet.filter((t) => t.driverId === driver.id).reduce((s, t) => s + t.amount, 0)
+    if (balance > 0)
+      throw new Error(`Você ainda tem saldo na carteira (R$ ${round(balance)}). Solicite o repasse e aguarde o pagamento antes de excluir a conta.`)
+    commit((db) => {
+      for (const d of db.deliveries) {
+        if (d.driverId === driver.id) {
+          d.driverId = undefined
+          d.driverRating = undefined
+        }
+        if (d.currentOfferDriverId === driver.id) d.currentOfferDriverId = undefined
+        d.declinedBy = d.declinedBy.filter((x) => x !== driver.id)
+      }
+      for (const t of db.wallet) if (t.driverId === driver.id) t.driverId = 'excluido'
+      for (const p of db.payouts)
+        if (p.driverId === driver.id) {
+          p.driverId = 'excluido'
+          p.pixKey = 'removida'
+        }
+      for (const o of db.occurrences)
+        if (o.driverId === driver.id) {
+          o.driverId = 'excluido'
+          o.description = ''
+        }
+      db.leads = db.leads.filter((l) => l.email?.toLowerCase() !== driver.email.toLowerCase())
+      db.drivers = db.drivers.filter((x) => x.id !== driver.id)
+    })
+    const s = { ...session }
+    delete s.driverId
+    setSession(s)
+  } else {
+    const biz = cur.businesses.find((x) => x.id === session.businessId)
+    if (!biz) throw new Error('Conta não encontrada')
+    if (biz.password !== password) throw new Error('Senha incorreta. A conta não foi excluída.')
+    if (cur.deliveries.some((d) => d.businessId === biz.id && !['delivered', 'canceled'].includes(d.status)))
+      throw new Error('Seu estabelecimento tem entregas em andamento. Conclua ou cancele antes de excluir a conta.')
+    commit((db) => {
+      for (const d of db.deliveries)
+        if (d.businessId === biz.id) {
+          d.customerName = 'Cliente removido'
+          d.customerPhone = undefined
+          d.dropoffAddress = '[removido]'
+          d.dropoffLat = 0
+          d.dropoffLng = 0
+          d.notes = undefined
+          d.paymentNote = undefined
+          d.securityCode = ''
+          d.trackingToken = uid()
+          d.notifications = []
+        }
+      db.notificationLogs = (db.notificationLogs ?? []).filter(
+        (n) => !db.deliveries.some((d) => d.businessId === biz.id && d.id === n.deliveryId),
+      )
+      const target = db.businesses.find((x) => x.id === biz.id)!
+      Object.assign(target, {
+        name: 'Estabelecimento excluído', ownerName: 'Usuário excluído', email: '', password: '',
+        phone: '', cnpj: undefined, address: '[removido]', city: '—', state: '--',
+        lat: 0, lng: 0, status: 'blocked' as const,
+      })
+      db.leads = db.leads.filter((l) => l.email?.toLowerCase() !== biz.email.toLowerCase())
+    })
+    const s = { ...session }
+    delete s.businessId
+    setSession(s)
+  }
+  try {
+    localStorage.removeItem('escalalog:push-token')
+  } catch {
+    /* ignore */
+  }
+}
+
 // ------------------------------------------------------------------ regras de negócio
 export function quote(s: Settings, distanceKm: number) {
   const priceTotal = round(s.baseFee + s.perKmFee * distanceKm)

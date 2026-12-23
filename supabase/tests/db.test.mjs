@@ -98,3 +98,72 @@ console.log((await as('authenticated', ids.d2, `select count(*) n from driver_ba
 await as('anon', null, `insert into leads (kind, name) values ('driver','Lead')`)
 console.log((await as('anon', null, `select count(*) n from leads`))[0].n == 0 ? '✓' : '✗', 'lead inserido; anônimo não lê leads')
 await expectErr('anônimo não altera configurações', as('anon', null, `update platform_settings set commission_pct = 0 returning 1`).then(r => { if (!r.length) throw new Error('0 linhas (RLS)') }))
+
+// ------------------------------------------------------------------
+// Migration 0002 + 0003 (exclusão de conta)
+// ------------------------------------------------------------------
+await db.exec(fs.readFileSync(new URL('../migrations/0002_logistics_intelligence.sql', import.meta.url), 'utf8'))
+console.log('✓ migração 0002 aplicada')
+await db.exec(fs.readFileSync(new URL('../migrations/0003_account_deletion.sql', import.meta.url), 'utf8'))
+console.log('✓ migração 0003 aplicada')
+
+const prepare = (uid) => as('service_role', null, `select prepare_account_deletion($1) r`, [uid])
+
+// usuário logado NÃO chama a RPC direto (só a Edge Function, service role)
+await expectErr('authenticated não executa prepare_account_deletion',
+  as('authenticated', ids.d1, `select prepare_account_deletion($1)`, [ids.d1]))
+await expectErr('anon não executa prepare_account_deletion',
+  as('anon', null, `select prepare_account_deletion($1)`, [ids.d1]))
+
+// admin não se autoexclui
+await expectErr('admin bloqueado', prepare(ids.adm))
+
+// entregador com saldo na carteira: bloqueado até sacar
+await expectErr('entregador com saldo bloqueado', prepare(ids.d1))
+
+// zera o saldo (ajuste) e exclui: histórico anonimizado, cadastro some
+await db.query(`insert into wallet_transactions (driver_id, type, amount, status, description)
+                values ($1, 'adjustment', -6.55, 'available', 'acerto teste')`, [ids.d1])
+const prepDriver = (await prepare(ids.d1))[0].r
+console.log(prepDriver.role === 'driver' ? '✓' : '✗', 'prepare entregador:', JSON.stringify(prepDriver))
+const afterDriver = (await db.query(`
+  select (select full_name from profiles where id=$1) nome,
+         (select cpf from drivers where id=$1) cpf,
+         (select last_lat from drivers where id=$1) lat,
+         (select count(*) from deliveries where driver_id=$1) entregas_vinculadas,
+         (select count(*) from wallet_transactions where driver_id is null) financeiro_anonimizado,
+         (select count(*) from delivery_events where actor_id=$1) eventos_vinculados`, [ids.d1])).rows[0]
+console.log(afterDriver.nome === 'Usuário excluído' && String(afterDriver.cpf).startsWith('excluido:') &&
+  afterDriver.lat == null && afterDriver.entregas_vinculadas == 0 &&
+  afterDriver.financeiro_anonimizado > 0 && afterDriver.eventos_vinculados == 0 ? '✓' : '✗',
+  'entregador anonimizado, histórico financeiro retido sem vínculo', afterDriver)
+// idempotente + delete do Auth cascateia sem travar em FK
+await prepare(ids.d1)
+await db.query(`delete from auth.users where id=$1`, [ids.d1])
+console.log((await db.query(`select count(*) n from profiles where id=$1`, [ids.d1])).rows[0].n == 0 ? '✓' : '✗',
+  'delete do auth.users cascateia perfil/entregador')
+
+// estabelecimento com entrega ativa: bloqueado; após cancelar, exclui
+ids.b2 = await mk('loja2@x.com', { role: 'business', owner_name: 'Lia', name: 'Loja2', category: 'Mercado', phone: '9', address: 'Rua B', city: 'SP', state: 'SP', lat: -23.55, lng: -46.63 })
+await db.query(`update businesses set status='approved' where owner_id=$1`, [ids.b2])
+const biz2 = (await db.query(`select id from businesses where owner_id=$1`, [ids.b2])).rows[0].id
+const del2 = (await as('authenticated', ids.b2, `select * from create_delivery($1,'Cliente Real','11988887777','Rua do Cliente, 10',-23.551,-46.631)`, [biz2]))[0]
+await expectErr('loja com entrega ativa bloqueada', prepare(ids.b2))
+await as('authenticated', ids.b2, `select cancel_delivery($1,'teste')`, [del2.id])
+const tokenAntes = del2.tracking_token
+await prepare(ids.b2)
+const afterBiz = (await db.query(`
+  select (select name from businesses where id=$1) loja,
+         (select owner_id from businesses where id=$1) dono,
+         (select customer_name from deliveries where id=$2) cliente,
+         (select customer_phone from deliveries where id=$2) fone,
+         (select tracking_token from deliveries where id=$2) token,
+         (select price_total from deliveries where id=$2) valor`, [biz2, del2.id])).rows[0]
+console.log(afterBiz.loja === 'Estabelecimento excluído' && afterBiz.dono == null &&
+  afterBiz.cliente === 'Cliente removido' && afterBiz.fone == null &&
+  afterBiz.token !== tokenAntes && Number(afterBiz.valor) > 0 ? '✓' : '✗',
+  'loja anonimizada, cliente removido, valor retido, link invalidado', afterBiz)
+await db.query(`delete from auth.users where id=$1`, [ids.b2])
+console.log((await db.query(`select count(*) n from businesses where id=$1`, [biz2])).rows[0].n == 1 ? '✓' : '✗',
+  'linha histórica da loja sobrevive anonimizada ao delete do Auth')
+console.log('✓ exclusão de conta (0003) OK')

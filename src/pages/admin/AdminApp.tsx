@@ -10,8 +10,10 @@ import {
   useDb, useSession, loginAdmin, logout, setDriverStatus, setBusinessStatus, processPayout, resolveOccurrence, updateSettings,
   toggleCity, addCity, resetDemo, balances,
 } from '../../lib/store'
-import { brl, km, dateTime, startOfDay, startOfMonth, ACTIVE, VEHICLE_LABEL, STATUS_LABEL } from '../../lib/utils'
-import type { DeliveryStatus, Driver } from '../../lib/types'
+import { brl, km, dateTime, time, startOfDay, startOfMonth, ACTIVE, VEHICLE_LABEL, STATUS_LABEL } from '../../lib/utils'
+import type { Delivery, DeliveryStatus, Driver } from '../../lib/types'
+import { costsOf, deadlineOf, etaText, ext, isAtRisk, RiskBadge, StageTimeline, sumCosts } from '../shared'
+import { NOTIFICATION_LABEL } from '../../lib/logistics'
 import { isDemo } from '../../lib/supabase'
 
 const NAV = [
@@ -34,6 +36,8 @@ export default function AdminApp() {
     payouts: d.payouts.filter((x) => x.status === 'requested').length,
     occ: d.occurrences.filter((x) => !x.resolved).length,
   }))
+  // Enquanto a sessão resolve (reload / URL direta /admin/*), mostra loading —
+  // nunca cai na tela de login antes de saber se já está logado.
   if (loading) return <Loading />
   if (!admin) return <AdminLogin />
 
@@ -107,6 +111,16 @@ function Overview() {
   const doneMonth = db.deliveries.filter((d) => d.status === 'delivered' && (d.deliveredAt ?? 0) >= startOfMonth())
   const active = db.deliveries.filter((d) => ACTIVE.includes(d.status) || d.status === 'searching')
   const online = db.drivers.filter((d) => d.isOnline)
+  const alerts = ((db as any).adminAlerts ?? []).filter((a: any) => !a.resolved)
+  const durations = doneMonth.map((d) => ((d.deliveredAt ?? 0) - d.createdAt) / 60000).filter((x) => x > 0)
+  const avgMin = durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : null
+  const withDeadline = doneMonth.filter((d) => deadlineOf(d) != null && d.deliveredAt != null)
+  const onTimePct = withDeadline.length
+    ? Math.round((withDeadline.filter((d) => d.deliveredAt! <= deadlineOf(d)!).length / withDeadline.length) * 100)
+    : null
+  const atRisk = active.filter((d) => isAtRisk(d))
+  const costsMonth = sumCosts(doneMonth)
+  const avgCost = doneMonth.length ? costsMonth.total / doneMonth.length : 0
   const pins: Pin[] = [
     ...db.businesses.filter((b) => b.status === 'approved').map((b) => ({ lat: b.lat, lng: b.lng, kind: 'business' as const, label: b.name })),
     ...online.filter((d) => d.lat).map((d) => ({ lat: d.lat!, lng: d.lng!, kind: 'driver' as const, label: d.fullName })),
@@ -115,12 +129,43 @@ function Overview() {
   return (
     <>
       <PageTitle title="Visão geral" sub="Operação em tempo real" />
+      {alerts.length > 0 && (
+        <div className="mb-5 rounded-2xl border border-red-200 bg-red-50 p-4">
+          <div className="flex items-center gap-2 font-bold text-red-700"><TriangleAlert size={18} /> {alerts.length} alerta(s) da operação</div>
+          <ul className="mt-2 space-y-1.5 text-sm text-red-800">
+            {alerts.slice(0, 8).map((a: any) => {
+              const del = a.deliveryId ? db.deliveries.find((d) => d.id === a.deliveryId) : undefined
+              return (
+                <li key={a.id} className="flex flex-wrap items-baseline gap-x-2">
+                  <span className="rounded bg-red-100 px-1.5 py-0.5 text-[11px] font-bold uppercase tracking-wide">{a.kind}</span>
+                  <span className="flex-1">{a.message}{del ? <> · <b>#{del.code}</b></> : null}</span>
+                  <span className="text-xs text-red-400">{dateTime(a.createdAt)}</span>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <Stat label="Entregas hoje" icon={<Package size={14} />} value={doneToday.length} />
         <Stat label="Em andamento" icon={<Activity size={14} />} value={active.length} />
         <Stat label="Entregadores online" icon={<Bike size={14} />} value={online.length} />
         <Stat label="Receita hoje" tone="brand" icon={<TrendingUp size={14} />} value={brl(doneToday.reduce((s, d) => s + d.platformFee, 0))} />
         <Stat label="Receita no mês" tone="dark" icon={<TrendingUp size={14} />} value={brl(doneMonth.reduce((s, d) => s + d.platformFee, 0))} />
+      </div>
+      <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-5">
+        <Stat label="Tempo médio (mês)" icon={<Activity size={14} />} value={avgMin != null ? `${avgMin} min` : '—'} />
+        <Stat label="No prazo (mês)" icon={<Check size={14} />} value={onTimePct != null ? `${onTimePct}%` : '—'} />
+        <Stat label="Em risco agora" icon={<TriangleAlert size={14} />} value={atRisk.length} />
+        <Stat label="Custo operacional (mês)" icon={<Banknote size={14} />} value={brl(costsMonth.total)} />
+        <Stat label="Custo médio / entrega" icon={<Banknote size={14} />} value={doneMonth.length ? brl(avgCost) : '—'} />
+      </div>
+      <div className="card mt-3 flex flex-wrap gap-x-6 gap-y-1 px-5 py-3 text-sm text-neutral-600">
+        <span className="font-bold text-ink">Custos do mês:</span>
+        <span>Mensagens <b className="text-ink">{brl(costsMonth.message)}</b></span>
+        <span>Mapas <b className="text-ink">{brl(costsMonth.maps)}</b></span>
+        <span>IA <b className="text-ink">{brl(costsMonth.ai)}</b></span>
+        <span className="text-neutral-400">({doneMonth.length} entregas concluídas)</span>
       </div>
       <div className="mt-5 grid gap-5 lg:grid-cols-[2fr_1fr]">
         <div className="card overflow-hidden">
@@ -143,6 +188,10 @@ function Overview() {
                   <div className="flex items-center justify-between"><span className="font-semibold">#{d.code}</span><StatusBadge status={d.status} /></div>
                   <div className="text-sm text-neutral-500">{db.businesses.find((b) => b.id === d.businessId)?.name} → {d.customerName}</div>
                   <div className="text-xs text-neutral-400">{db.drivers.find((x) => x.id === d.driverId)?.fullName ?? 'Sem entregador'}</div>
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-neutral-500">
+                    <span>ETA <b className="text-ink">{etaText(d, db.drivers.find((x) => x.id === d.driverId), db.businesses.find((b) => b.id === d.businessId)) ?? '—'}</b></span>
+                    <RiskBadge d={d} />
+                  </div>
                 </div>
               ))}
             </div>
@@ -157,6 +206,8 @@ function Overview() {
 function DeliveriesPage() {
   const db = useDb((d) => d)
   const [filter, setFilter] = useState<'all' | DeliveryStatus | 'active'>('all')
+  const [selId, setSelId] = useState<string | null>(null)
+  const sel = selId ? db.deliveries.find((d) => d.id === selId) : undefined
   const list = db.deliveries.filter((d) => filter === 'all' || (filter === 'active' ? ACTIVE.includes(d.status) : d.status === filter))
   return (
     <>
@@ -169,20 +220,25 @@ function DeliveriesPage() {
       <div className="card overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="text-left text-xs uppercase tracking-wide text-neutral-500">
-            <tr className="border-b border-neutral-100">{['Pedido', 'Data', 'Estabelecimento', 'Cliente', 'Entregador', 'Distância', 'Valor', 'Comissão', 'Repasse', 'Status'].map((h) => <th key={h} className="whitespace-nowrap px-4 py-3">{h}</th>)}</tr>
+            <tr className="border-b border-neutral-100">{['Pedido', 'Data', 'Estabelecimento', 'Cliente', 'Entregador', 'Distância', 'ETA', 'Valor', 'Comissão', 'Repasse', 'Custo', 'Status'].map((h) => <th key={h} className="whitespace-nowrap px-4 py-3">{h}</th>)}</tr>
           </thead>
           <tbody className="divide-y divide-neutral-100">
             {list.slice(0, 100).map((d) => (
-              <tr key={d.id} className="hover:bg-paper">
-                <td className="px-4 py-3 font-semibold"><a href={`/rastreio/${d.trackingToken}`} target="_blank" className="hover:text-brand-600">#{d.code}</a></td>
+              <tr key={d.id} onClick={() => setSelId(selId === d.id ? null : d.id)} className={`cursor-pointer hover:bg-paper ${selId === d.id ? 'bg-brand-50' : ''}`}>
+                <td className="px-4 py-3 font-semibold"><a href={`/rastreio/${d.trackingToken}`} target="_blank" onClick={(e) => e.stopPropagation()} className="hover:text-brand-600">#{d.code}</a></td>
                 <td className="whitespace-nowrap px-4 py-3 text-neutral-500">{dateTime(d.createdAt)}</td>
                 <td className="px-4 py-3">{db.businesses.find((b) => b.id === d.businessId)?.name}</td>
                 <td className="px-4 py-3">{d.customerName}</td>
                 <td className="px-4 py-3">{db.drivers.find((x) => x.id === d.driverId)?.fullName ?? '—'}</td>
                 <td className="px-4 py-3">{km(d.distanceKm)}</td>
+                <td className="whitespace-nowrap px-4 py-3">
+                  <span className="font-medium">{etaText(d, db.drivers.find((x) => x.id === d.driverId), db.businesses.find((b) => b.id === d.businessId)) ?? '—'}</span>
+                  <span className="mt-0.5 block"><RiskBadge d={d} /></span>
+                </td>
                 <td className="px-4 py-3 font-semibold">{brl(d.priceTotal)}</td>
                 <td className="px-4 py-3 text-brand-600">{brl(d.platformFee)}</td>
                 <td className="px-4 py-3">{brl(d.driverPayout)}</td>
+                <td className="px-4 py-3 text-neutral-500">{brl(costsOf(d).total)}</td>
                 <td className="px-4 py-3"><StatusBadge status={d.status} /></td>
               </tr>
             ))}
@@ -190,7 +246,81 @@ function DeliveriesPage() {
         </table>
         {list.length === 0 && <Empty icon={<Package />} title="Nada por aqui" />}
       </div>
+      {sel && <DeliveryDetailAdmin d={sel} />}
     </>
+  )
+}
+
+function DeliveryDetailAdmin({ d }: { d: Delivery }) {
+  const db = useDb((x) => x)
+  const biz = db.businesses.find((b) => b.id === d.businessId)
+  const drv = db.drivers.find((x) => x.id === d.driverId)
+  const x = ext(d)
+  const c = costsOf(d)
+  const logs: any[] = (((db as any).notificationLogs ?? []) as any[]).filter((n) => n.deliveryId === d.id)
+  const notifs: any[] = logs.length ? logs : ((d as any).notifications ?? [])
+  const alerts: any[] = (((db as any).adminAlerts ?? []) as any[]).filter((a) => a.deliveryId === d.id)
+  return (
+    <div className="card mt-5 p-5">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-display text-lg font-bold">#{d.code}</span>
+        <StatusBadge status={d.status} />
+        <RiskBadge d={d} />
+        <span className="text-sm text-neutral-500">{biz?.name} → {d.customerName}{drv ? ` · ${drv.fullName}` : ''}</span>
+        <a href={`/rastreio/${d.trackingToken}`} target="_blank" className="ml-auto text-sm font-semibold text-brand-600">Rastreio do cliente</a>
+      </div>
+      <div className="mt-2 text-sm text-neutral-500">{d.dropoffAddress}{d.notes ? ` · ${d.notes}` : ''}</div>
+      <div className="mt-4 grid gap-5 lg:grid-cols-3">
+        <div>
+          <div className="label">ETA / prazos</div>
+          <dl className="space-y-1 text-sm">
+            <div className="flex justify-between"><dt className="text-neutral-500">Previsão</dt><dd className="font-semibold">{etaText(d, drv, biz) ?? '—'}</dd></div>
+            {x.promisedAt != null && <div className="flex justify-between"><dt className="text-neutral-500">Prometido até</dt><dd className="font-semibold">{time(x.promisedAt)}</dd></div>}
+            {x.offerExpiresAt != null && d.status === 'searching' && <div className="flex justify-between"><dt className="text-neutral-500">Oferta expira</dt><dd className="font-semibold">{time(x.offerExpiresAt)}</dd></div>}
+            <div className="flex justify-between"><dt className="text-neutral-500">Distância</dt><dd className="font-semibold">{km(d.distanceKm)}</dd></div>
+          </dl>
+          <div className="label mt-4">Custos desta entrega</div>
+          <dl className="space-y-1 text-sm">
+            <div className="flex justify-between"><dt className="text-neutral-500">Mensagens</dt><dd>{brl(c.message)}</dd></div>
+            <div className="flex justify-between"><dt className="text-neutral-500">Mapas</dt><dd>{brl(c.maps)}</dd></div>
+            <div className="flex justify-between"><dt className="text-neutral-500">IA</dt><dd>{brl(c.ai)}</dd></div>
+            <div className="flex justify-between border-t border-neutral-100 pt-1 font-semibold"><dt>Total</dt><dd>{brl(c.total)}</dd></div>
+          </dl>
+          {alerts.length > 0 && (
+            <>
+              <div className="label mt-4">Alertas</div>
+              <ul className="space-y-1 text-sm text-red-700">
+                {alerts.map((a) => <li key={a.id}>{a.resolved ? '✓ ' : ''}{a.message} <span className="text-xs text-neutral-400">{dateTime(a.createdAt)}</span></li>)}
+              </ul>
+            </>
+          )}
+        </div>
+        <div>
+          <div className="label">Linha do tempo</div>
+          <StageTimeline d={d} showAll />
+        </div>
+        <div>
+          <div className="label">Notificações ao cliente</div>
+          {notifs.length === 0 ? (
+            <p className="text-sm text-neutral-400">Nenhuma notificação registrada.</p>
+          ) : (
+            <ul className="space-y-2.5">
+              {notifs.map((n) => (
+                <li key={n.id} className="rounded-xl bg-paper px-3 py-2 text-sm">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="rounded bg-white px-1.5 py-0.5 font-bold">{(NOTIFICATION_LABEL as Record<string, string>)[n.kind] ?? n.kind}</span>
+                    <span className={`font-semibold ${n.status === 'failed' ? 'text-red-600' : 'text-emerald-600'}`}>{n.status}</span>
+                    <span className="text-neutral-400">{dateTime(n.createdAt)}</span>
+                    {n.cost != null && <span className="ml-auto text-neutral-500">{brl(n.cost)}</span>}
+                  </div>
+                  {n.body && <div className="mt-1 text-neutral-600">{n.body}</div>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -390,10 +520,11 @@ function LeadsPage() {
 function SettingsPage() {
   const s = useDb((d) => d.settings)
   const cities = useDb((d) => d.cities)
-  const [f, setF] = useState(s)
+  // Campos novos de custo/URL pública: any-cast p/ compilar mesmo sem o tipo atualizado.
+  const [f, setF] = useState<any>({ publicBaseUrl: '', ...s })
   const [saved, setSaved] = useState(false)
   const [city, setCity] = useState({ name: '', state: '' })
-  const num = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: parseFloat(e.target.value) || 0 })
+  const num = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: parseFloat(e.target.value) || 0 })
   const example = f.baseFee + f.perKmFee * 4
   return (
     <>
@@ -412,6 +543,14 @@ function SettingsPage() {
           <div className="rounded-xl bg-paper p-3 text-sm">
             Exemplo, entrega de 4 km: estabelecimento paga <b>{brl(example)}</b> · entregador recebe <b>{brl(example * (1 - f.commissionPct / 100))}</b> · Escala Log fica com <b className="text-brand-600">{brl(example * f.commissionPct / 100)}</b>
           </div>
+          <h2 className="pt-2 font-bold">Custos operacionais e links</h2>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Custo por mensagem (R$)"><input type="number" step="0.01" min="0" className="input" value={f.messageCostPerSend ?? 0} onChange={num('messageCostPerSend')} /></Field>
+            <Field label="Custo de mapas / entrega (R$)"><input type="number" step="0.01" min="0" className="input" value={f.mapsCostPerDelivery ?? 0} onChange={num('mapsCostPerDelivery')} /></Field>
+            <Field label="Custo de IA / pedido (R$)"><input type="number" step="0.01" min="0" className="input" value={f.aiCostPerParse ?? 0} onChange={num('aiCostPerParse')} /></Field>
+            <Field label="URL pública (links de rastreio)"><input className="input" placeholder="https://app.exemplo.com" value={f.publicBaseUrl ?? ''} onChange={(e) => setF({ ...f, publicBaseUrl: e.target.value })} /></Field>
+          </div>
+          <p className="text-xs text-neutral-400">Usados para estimar o custo por entrega (mensagens + mapas + IA) e montar o link enviado ao cliente.</p>
           <Button>{saved ? <><Check size={16} /> Salvo</> : 'Salvar configurações'}</Button>
         </form>
         <div className="space-y-5">

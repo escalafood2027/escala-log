@@ -7,14 +7,30 @@
  */
 import type { RealtimePostgresChangesPayload } from '@supabase/supabase-js'
 import { supabase } from './supabase'
-import { replaceDb, setSessionExternal, getDb } from './store'
-import type { Business, City, Db, Delivery, Driver, DriverDoc, Lead, Occurrence, Payout, Session, Settings, WalletTx } from './types'
+import { replaceDb, setSessionExternal, getDb, DEFAULT_SETTINGS } from './store'
+import { parseOrderText } from './logistics'
+import type {
+  AdminAlert, Business, City, CustomerNotification, Db, Delivery, Driver, DriverDoc, Lead,
+  Occurrence, ParsedOrder, Payout, Session, Settings, WalletTx,
+} from './types'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Row = Record<string, any>
 const sb = () => supabase!
 const ts = (v?: string | null) => (v ? Date.parse(v) : 0)
+const tsOpt = (v?: string | null) => (v ? Date.parse(v) : undefined)
 const num = (v: unknown) => (v == null ? undefined : Number(v))
+
+/** Migration 0002 ainda não aplicada: tabela/coluna/RPC ausente não pode quebrar o app. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const isMissingSchema = (e: any) =>
+  !!e &&
+  (e.code === 'PGRST202' || // função não encontrada no schema cache
+    e.code === 'PGRST204' || // coluna não encontrada
+    e.code === '42P01' || // relation does not exist
+    e.code === '42703' || // column does not exist
+    e.code === '42883' || // function does not exist
+    /does not exist|could not find|schema cache/i.test(String(e.message ?? '')))
 
 type Me = { id: string; role: 'driver' | 'business' | 'admin' }
 let me: Me | null = null
@@ -46,8 +62,12 @@ const mapSettings = (r: Row | null): Settings =>
         offerTimeoutSeconds: r.offer_timeout_seconds,
         pendingHoldHours: Number(r.pending_hold_hours),
         minPayout: Number(r.min_payout),
+        messageCostPerSend: num(r.message_cost_per_send) ?? DEFAULT_SETTINGS.messageCostPerSend,
+        mapsCostPerDelivery: num(r.maps_cost_per_delivery) ?? DEFAULT_SETTINGS.mapsCostPerDelivery,
+        aiCostPerParse: num(r.ai_cost_per_parse) ?? DEFAULT_SETTINGS.aiCostPerParse,
+        publicBaseUrl: r.public_base_url ?? undefined,
       }
-    : { commissionPct: 15, baseFee: 6, perKmFee: 1.8, offerTimeoutSeconds: 30, pendingHoldHours: 24, minPayout: 20 }
+    : { ...DEFAULT_SETTINGS }
 
 function mapDriver(r: Row, signed: Record<string, string>): Driver {
   const p = r.profiles ?? {}
@@ -77,6 +97,8 @@ function mapDriver(r: Row, signed: Record<string, string>): Driver {
     isOnline: r.is_online,
     lat: r.last_lat ?? undefined,
     lng: r.last_lng ?? undefined,
+    locationConsent: r.location_consent ?? undefined,
+    locationConsentAt: tsOpt(r.location_consent_at),
     ratingAvg: Number(r.rating_avg),
     ratingCount: r.rating_count,
     createdAt: ts(r.created_at),
@@ -124,13 +146,52 @@ const mapDelivery = (r: Row): Delivery => ({
   trackingToken: r.tracking_token,
   declinedBy: (r.delivery_offers ?? []).filter((o: Row) => o.status === 'declined' || o.status === 'expired').map((o: Row) => o.driver_id),
   events: (r.delivery_events ?? [])
-    .map((e: Row) => ({ status: e.status, at: ts(e.created_at) }))
+    .map((e: Row) => ({ status: e.status, at: ts(e.created_at), kind: e.kind ?? undefined, note: e.note ?? undefined }))
     .sort((a: { at: number }, b: { at: number }) => a.at - b.at),
   createdAt: ts(r.created_at),
-  deliveredAt: r.delivered_at ? ts(r.delivered_at) : undefined,
-  canceledAt: r.canceled_at ? ts(r.canceled_at) : undefined,
+  deliveredAt: tsOpt(r.delivered_at),
+  canceledAt: tsOpt(r.canceled_at),
   cancelReason: r.cancel_reason ?? undefined,
   driverRating: r.driver_rating ?? undefined,
+  offeredAt: tsOpt(r.offered_at),
+  acceptedAt: tsOpt(r.accepted_at),
+  arrivedPickupAt: tsOpt(r.arrived_pickup_at),
+  pickedUpAt: tsOpt(r.picked_up_at),
+  arrivedDropoffAt: tsOpt(r.arrived_dropoff_at),
+  etaEarliestAt: tsOpt(r.eta_earliest_at),
+  etaLatestAt: tsOpt(r.eta_latest_at),
+  promisedAt: tsOpt(r.promised_at),
+  atRisk: r.at_risk ?? undefined,
+  delayMinutes: num(r.delay_minutes),
+  currentOfferDriverId: r.current_offer_driver_id ?? undefined,
+  offerExpiresAt: tsOpt(r.offer_expires_at),
+  offerScore: num(r.offer_score),
+  messageCost: num(r.message_cost),
+  mapsCost: num(r.maps_cost),
+  aiCost: num(r.ai_cost),
+})
+
+const mapNotification = (r: Row): CustomerNotification => ({
+  id: r.id,
+  deliveryId: r.delivery_id,
+  kind: r.kind ?? r.type ?? '',
+  channel: r.channel ?? undefined,
+  to: r.recipient ?? r.to_phone ?? r.phone ?? r.to ?? undefined,
+  body: r.body ?? r.message ?? undefined,
+  status: r.status ?? 'queued',
+  cost: num(r.cost),
+  error: r.error ?? undefined,
+  createdAt: ts(r.created_at),
+  sentAt: tsOpt(r.sent_at),
+})
+const mapAdminAlert = (r: Row): AdminAlert => ({
+  id: r.id,
+  deliveryId: r.delivery_id ?? undefined,
+  kind: r.kind ?? r.type ?? 'alert',
+  message: r.message ?? r.title ?? r.description ?? '',
+  resolved: r.resolved ?? r.is_resolved ?? (r.resolved_at ? true : false),
+  createdAt: ts(r.created_at),
+  resolvedAt: tsOpt(r.resolved_at),
 })
 
 const mapWallet = (r: Row): WalletTx => ({
@@ -158,23 +219,47 @@ const mapLead = (r: Row): Lead => ({
 const mapCity = (r: Row): City => ({ name: r.name, state: r.state, active: r.active })
 
 // ------------------------------------------------------------------ leitura
-const DELIVERY_SELECT = '*, delivery_events(status, created_at), delivery_offers(driver_id, status)'
+const DELIVERY_SELECT = '*, delivery_events(status, created_at, kind, note), delivery_offers(driver_id, status)'
+const DELIVERY_SELECT_LEGACY = '*, delivery_events(status, created_at), delivery_offers(driver_id, status)'
+let deliverySelect = DELIVERY_SELECT
+
+async function fetchDeliveries() {
+  const q = (sel: string) => sb().from('deliveries').select(sel).order('created_at', { ascending: false }).limit(300)
+  let r = await q(deliverySelect)
+  if (r.error && deliverySelect !== DELIVERY_SELECT_LEGACY && isMissingSchema(r.error)) {
+    deliverySelect = DELIVERY_SELECT_LEGACY // migration 0002 ainda não aplicada
+    r = await q(deliverySelect)
+  }
+  return r
+}
+
+/** Tabela nova (0002) ausente ou sem permissão: degrada para lista vazia. */
+async function fetchOptional(table: string) {
+  try {
+    const r = await sb().from(table).select('*').order('created_at', { ascending: false }).limit(300)
+    return r.error ? [] : ((r.data ?? []) as Row[])
+  } catch {
+    return []
+  }
+}
 
 async function refetch() {
   const client = sb()
   const logged = !!me
   const empty = { data: [] as Row[], error: null }
-  const [settings, cities, drivers, businesses, deliveries, occ, wallet, payouts, leads, positions] = await Promise.all([
+  const [settings, cities, drivers, businesses, deliveries, occ, wallet, payouts, leads, positions, alertRows, notificationRows] = await Promise.all([
     client.from('platform_settings').select('*').maybeSingle(),
     client.from('cities').select('*').order('id'),
     logged ? client.from('drivers').select('*, profiles(full_name, email, phone, avatar_url), driver_documents(doc_type, storage_path)') : empty,
     logged ? client.from('businesses').select('*, profiles(full_name, email)') : empty,
-    logged ? client.from('deliveries').select(DELIVERY_SELECT).order('created_at', { ascending: false }).limit(300) : empty,
+    logged ? fetchDeliveries() : empty,
     logged ? client.from('occurrences').select('*').order('created_at', { ascending: false }) : empty,
     logged && me!.role !== 'business' ? client.from('wallet_transactions').select('*') : empty,
     logged && me!.role !== 'business' ? client.from('payout_requests').select('*').order('created_at', { ascending: false }) : empty,
     me?.role === 'admin' ? client.from('leads').select('*').order('created_at', { ascending: false }) : empty,
     me?.role === 'business' ? client.rpc('online_driver_positions') : empty,
+    logged ? fetchOptional('admin_alerts') : Promise.resolve([] as Row[]),
+    logged ? fetchOptional('customer_notifications') : Promise.resolve([] as Row[]),
   ])
 
   // Documentos: URLs assinadas (bucket privado) só para o admin
@@ -201,17 +286,23 @@ async function refetch() {
     })
   }
 
+  const notificationLogs = notificationRows.map(mapNotification)
+  const mappedDeliveries = ((deliveries.data ?? []) as Row[]).map(mapDelivery)
+  for (const d of mappedDeliveries) d.notifications = notificationLogs.filter((n) => n.deliveryId === d.id)
+
   const next: Db = {
     version: 1,
     settings: mapSettings(settings.data as Row | null),
     cities: ((cities.data ?? []) as Row[]).map(mapCity),
     drivers: mappedDrivers,
     businesses: ((businesses.data ?? []) as Row[]).map(mapBusiness),
-    deliveries: ((deliveries.data ?? []) as Row[]).map(mapDelivery),
+    deliveries: mappedDeliveries,
     occurrences: ((occ.data ?? []) as Row[]).map(mapOcc),
     wallet: ((wallet.data ?? []) as Row[]).map(mapWallet),
     payouts: ((payouts.data ?? []) as Row[]).map(mapPayout),
     leads: ((leads.data ?? []) as Row[]).map(mapLead),
+    adminAlerts: alertRows.map(mapAdminAlert),
+    notificationLogs,
   }
   replaceDb(next)
 }
@@ -224,7 +315,10 @@ function scheduleRefetch() {
 
 // ------------------------------------------------------------------ realtime
 const TABLES = ['deliveries', 'delivery_events', 'delivery_offers', 'drivers', 'businesses', 'wallet_transactions', 'payout_requests', 'occurrences', 'platform_settings', 'cities']
+// Tabelas da migration 0002 num canal separado: se ainda não existirem, o erro não derruba o canal principal.
+const EXTRA_TABLES = ['customer_notifications', 'admin_alerts']
 let channel: ReturnType<ReturnType<typeof sb>['channel']> | null = null
+let extraChannel: ReturnType<ReturnType<typeof sb>['channel']> | null = null
 
 function onChange(table: string, p: RealtimePostgresChangesPayload<Row>) {
   // Posição do entregador muda a cada poucos segundos: atualiza só lat/lng, sem recarregar tudo
@@ -232,7 +326,7 @@ function onChange(table: string, p: RealtimePostgresChangesPayload<Row>) {
     const n = p.new as Row
     const cur = getDb()
     const d = cur.drivers.find((x) => x.id === n.id)
-    if (d && d.isOnline === n.is_online && d.status === n.status) {
+    if (d && d.isOnline === n.is_online && d.status === n.status && (n.location_consent === undefined || d.locationConsent === n.location_consent)) {
       replaceDb({ ...cur, drivers: cur.drivers.map((x) => (x.id === n.id ? { ...x, lat: n.last_lat ?? undefined, lng: n.last_lng ?? undefined } : x)) })
       return
     }
@@ -242,53 +336,137 @@ function onChange(table: string, p: RealtimePostgresChangesPayload<Row>) {
 
 function subscribe() {
   if (channel) void sb().removeChannel(channel)
+  if (extraChannel) void sb().removeChannel(extraChannel)
+  channel = null
+  extraChannel = null
   if (!me) return
   channel = sb().channel(`escalalog-${me.id}`)
   for (const table of TABLES) channel.on('postgres_changes', { event: '*', schema: 'public', table }, (p) => onChange(table, p))
   channel.subscribe()
+  extraChannel = sb().channel(`escalalog-extra-${me.id}`)
+  for (const table of EXTRA_TABLES) extraChannel.on('postgres_changes', { event: '*', schema: 'public', table }, (p) => onChange(table, p))
+  extraChannel.subscribe()
 }
 
 // ------------------------------------------------------------------ sessão
-async function loadSession(uid: string | null) {
-  me = null
+// lastUid: undefined = sessão inicial ainda não resolvida (loading continua true;
+// nunca marcamos "deslogado" antes de getSession/onAuthStateChange responder).
+let lastUid: string | null | undefined
+let requestedUid: string | null | undefined
+let sessionLoadInFlight: Promise<void> | null = null
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+async function doLoadSession(uid: string | null) {
   const s: Session = {}
+  let nextMe: Me | null = null
   if (uid) {
-    const { data: p } = await sb().from('profiles').select('id, role').eq('id', uid).maybeSingle()
+    let { data: p } = await sb().from('profiles').select('id, role').eq('id', uid).maybeSingle()
+    if (!p) {
+      // Profile pode atrasar um instante (trigger de cadastro): tenta de novo uma vez.
+      await sleep(600)
+      ;({ data: p } = await sb().from('profiles').select('id, role').eq('id', uid).maybeSingle())
+    }
+    if (requestedUid !== uid) return // uma sessão mais nova já foi pedida; ela vence
     if (p) {
-      me = p as Me
+      nextMe = p as Me
       if (p.role === 'driver') s.driverId = uid
       if (p.role === 'admin') s.admin = true
       if (p.role === 'business') {
-        const { data: b } = await sb().from('businesses').select('id').eq('owner_id', uid).limit(1).maybeSingle()
+        let { data: b } = await sb().from('businesses').select('id').eq('owner_id', uid).limit(1).maybeSingle()
+        if (!b) {
+          await sleep(600)
+          ;({ data: b } = await sb().from('businesses').select('id').eq('owner_id', uid).limit(1).maybeSingle())
+        }
+        if (requestedUid !== uid) return
         if (b) s.businessId = b.id
       }
     }
   }
+  me = nextMe
   await refetch()
+  if (requestedUid !== uid) return
   subscribe()
-  setSessionExternal(s)
+  setSessionExternal(s) // sem loading: sessão resolvida (logado ou não)
 }
 
+/** Dedupe: chamadas concorrentes compartilham o carregamento; o uid mais recente vence. */
+function loadSession(uid: string | null): Promise<void> {
+  requestedUid = uid
+  if (sessionLoadInFlight) return sessionLoadInFlight
+  sessionLoadInFlight = (async () => {
+    try {
+      for (;;) {
+        const target = requestedUid as string | null
+        await doLoadSession(target)
+        if (requestedUid === target) break
+      }
+    } finally {
+      sessionLoadInFlight = null
+    }
+  })()
+  return sessionLoadInFlight
+}
+
+function handleAuthUid(uid: string | null) {
+  if (uid === lastUid) return // TOKEN_REFRESHED/SIGNED_IN repetido: não recarrega nem derruba a sessão
+  lastUid = uid
+  // Chamadas ao Supabase fora do callback do onAuthStateChange (recomendação do supabase-js).
+  setTimeout(() => void loadSession(uid), 0)
+}
+
+let remoteInitialized = false
 export function initRemote() {
-  // onAuthStateChange dispara INITIAL_SESSION ao iniciar. Chamadas ao Supabase dentro dele vão num setTimeout (recomendação do supabase-js).
-  let lastUid: string | null | undefined
+  if (remoteInitialized) return
+  remoteInitialized = true
   sb().auth.onAuthStateChange((_event, session) => {
-    const uid = session?.user.id ?? null
-    if (uid === lastUid) return
-    lastUid = uid
-    setTimeout(() => void loadSession(uid), 0)
+    handleAuthUid(session?.user.id ?? null)
   })
+  // Além do listener, resolve a sessão inicial explicitamente (refresh de página).
+  void sb()
+    .auth.getSession()
+    .then(({ data }) => handleAuthUid(data.session?.user.id ?? null))
+    .catch(() => handleAuthUid(null))
 }
 
 async function signIn(email: string, password: string, role: 'driver' | 'business' | 'admin') {
   const data = check(await sb().auth.signInWithPassword({ email, password }))
-  const { data: p } = await sb().from('profiles').select('role').eq('id', data.user!.id).maybeSingle()
+  const uid = data.user!.id
+  lastUid = uid // o listener (SIGNED_IN) não recarrega em duplicidade
+  const { data: p } = await sb().from('profiles').select('role').eq('id', uid).maybeSingle()
   if (p?.role !== role) {
+    lastUid = null
     await sb().auth.signOut()
+    await loadSession(null)
     const where = { driver: 'entregador', business: 'estabelecimento', admin: 'administrador' }[role]
     throw new Error(`Esta conta não é de ${where}`)
   }
-  await loadSession(data.user!.id)
+  await loadSession(uid)
+}
+
+/** Aceita a resposta da Edge Function em camelCase ou snake_case. */
+function normalizeParsed(data: Row, text: string): ParsedOrder {
+  const r: Row = (data.parsed ?? data.order ?? data) as Row
+  const str = (...keys: string[]) => {
+    for (const k of keys) if (typeof r[k] === 'string' && r[k].trim()) return r[k].trim()
+    return ''
+  }
+  const parsed: ParsedOrder = {
+    customerName: str('customerName', 'customer_name', 'name'),
+    customerPhone: str('customerPhone', 'customer_phone', 'phone'),
+    address: str('address', 'dropoffAddress', 'dropoff_address'),
+    complement: str('complement'),
+    notes: str('notes', 'note', 'observation'),
+    missing: Array.isArray(r.missing) ? r.missing.map(String) : [],
+    source: r.source === 'local' ? 'local' : r.source === 'edge' ? 'edge' : 'ai',
+  }
+  if (!parsed.customerName && !parsed.customerPhone && !parsed.address) return parseOrderText(text)
+  if (!Array.isArray(r.missing)) {
+    if (!parsed.customerName) parsed.missing.push('customerName')
+    if (!parsed.customerPhone) parsed.missing.push('customerPhone')
+    if (!parsed.address) parsed.missing.push('address')
+  }
+  return parsed
 }
 
 // ------------------------------------------------------------------ ações
@@ -299,7 +477,9 @@ export const remote = {
 
   async logout(role: 'driver' | 'business' | 'admin') {
     if (role === 'driver' && me?.role === 'driver') await sb().from('drivers').update({ is_online: false }).eq('id', me.id)
+    lastUid = null
     await sb().auth.signOut()
+    await loadSession(null)
   },
 
   async registerDriver(d: Omit<Driver, 'id' | 'status' | 'isOnline' | 'ratingAvg' | 'ratingCount' | 'createdAt'>) {
@@ -325,6 +505,7 @@ export const remote = {
       check(await sb().from('profiles').update({ avatar_url: url }).eq('id', uid))
     }
     await uploadDocs(uid, d.documents)
+    lastUid = uid
     await loadSession(uid)
   },
 
@@ -342,6 +523,7 @@ export const remote = {
       }),
     )
     if (!data.session) throw new Error('Conta criada! Confirme seu e-mail e depois entre.')
+    lastUid = data.user!.id
     await loadSession(data.user!.id)
   },
 
@@ -354,17 +536,80 @@ export const remote = {
     await refetch() // ficar online libera a leitura das corridas disponíveis (RLS)
   },
   async updateDriverLocation(id: string, lat: number, lng: number) {
+    const known = getDb().drivers.find((x) => x.id === id)
+    if (known && known.locationConsent === false) return // sem consentimento: não envia
     // mostra na hora no próprio mapa; o Realtime leva aos outros
     const cur = getDb()
     replaceDb({ ...cur, drivers: cur.drivers.map((x) => (x.id === id ? { ...x, lat, lng } : x)) })
-    await sb().from('drivers').update({ last_lat: lat, last_lng: lng, last_seen_at: new Date().toISOString() }).eq('id', id)
+    const r = await sb().rpc('update_driver_location', { p_lat: lat, p_lng: lng })
+    if (r.error && isMissingSchema(r.error)) {
+      // RPC da migration 0002 ausente: atualização direta legada
+      await sb().from('drivers').update({ last_lat: lat, last_lng: lng, last_seen_at: new Date().toISOString() }).eq('id', id)
+    }
+    // Outros erros (offline/sem consentimento no servidor): silencioso, é chamado com frequência.
+  },
+  async setLocationConsent(id: string, consent: boolean) {
+    const cur = getDb()
+    replaceDb({
+      ...cur,
+      drivers: cur.drivers.map((x) =>
+        x.id === id ? { ...x, locationConsent: consent, locationConsentAt: consent ? Date.now() : undefined } : x,
+      ),
+    })
+    const r = await sb()
+      .from('drivers')
+      .update({ location_consent: consent, location_consent_at: consent ? new Date().toISOString() : null })
+      .eq('id', id)
+    if (r.error && !isMissingSchema(r.error)) throw new Error(friendly(r.error.message))
+    if (!r.error) await refetch()
+    // Coluna ausente (0002 não aplicada): mantém o estado local otimista.
+  },
+  async expireOffers() {
+    const r = await sb().rpc('expire_offers')
+    if (r.error) {
+      if (isMissingSchema(r.error)) return false
+      throw new Error(friendly(r.error.message))
+    }
+    await refetch()
+    return true
+  },
+  async dispatchDelivery(deliveryId: string) {
+    const r = await sb().rpc('dispatch_delivery', { p_delivery_id: deliveryId })
+    if (r.error) {
+      if (isMissingSchema(r.error)) return null
+      throw new Error(friendly(r.error.message))
+    }
+    await refetch()
+    return (r.data as string | null) ?? null
+  },
+  async parseOrderMessage(text: string): Promise<ParsedOrder> {
+    try {
+      const { data, error } = await sb().functions.invoke('parse-order', { body: { text } })
+      if (error || !data) throw error ?? new Error('parse-order sem resposta')
+      return normalizeParsed(data as Row, text)
+    } catch {
+      return parseOrderText(text) // Edge Function ausente/falhou: parser local
+    }
+  },
+  async resolveAdminAlert(id: string) {
+    const cur = getDb()
+    replaceDb({
+      ...cur,
+      adminAlerts: (cur.adminAlerts ?? []).map((a) => (a.id === id ? { ...a, resolved: true, resolvedAt: Date.now() } : a)),
+    })
+    const r = await sb().from('admin_alerts').update({ resolved: true, resolved_at: new Date().toISOString() }).eq('id', id)
+    if (r.error && !isMissingSchema(r.error)) throw new Error(friendly(r.error.message))
   },
   async setBusinessStatus(id: string, status: Business['status']) {
     check(await sb().from('businesses').update({ status }).eq('id', id))
     await refetch()
   },
 
-  async createDelivery(businessId: string, d: Pick<Delivery, 'customerName' | 'customerPhone' | 'dropoffAddress' | 'dropoffLat' | 'dropoffLng' | 'notes' | 'orderValue' | 'paymentNote'>) {
+  async createDelivery(
+    businessId: string,
+    d: Pick<Delivery, 'customerName' | 'customerPhone' | 'dropoffAddress' | 'dropoffLat' | 'dropoffLng' | 'notes' | 'orderValue' | 'paymentNote'> & { aiCost?: number },
+  ) {
+    // RPC inalterada: o servidor define ETA/custos e dispara o despacho.
     const row = check(
       await sb().rpc('create_delivery', {
         p_business_id: businessId, p_customer_name: d.customerName, p_customer_phone: d.customerPhone ?? '',
@@ -378,7 +623,19 @@ export const remote = {
   async declineOffer(driverId: string, deliveryId: string, expired = false) {
     // otimista: some da tela na hora
     const cur = getDb()
-    replaceDb({ ...cur, deliveries: cur.deliveries.map((d) => (d.id === deliveryId ? { ...d, declinedBy: [...d.declinedBy, driverId] } : d)) })
+    replaceDb({
+      ...cur,
+      deliveries: cur.deliveries.map((d) =>
+        d.id === deliveryId
+          ? {
+              ...d,
+              declinedBy: [...d.declinedBy, driverId],
+              currentOfferDriverId: d.currentOfferDriverId === driverId ? undefined : d.currentOfferDriverId,
+              offerExpiresAt: d.currentOfferDriverId === driverId ? undefined : d.offerExpiresAt,
+            }
+          : d,
+      ),
+    })
     check(await sb().rpc('decline_delivery', { p_delivery_id: deliveryId, p_expired: expired }))
   },
   async acceptDelivery(_driverId: string, deliveryId: string) {
@@ -426,8 +683,18 @@ export const remote = {
     if (s.offerTimeoutSeconds != null) m.offer_timeout_seconds = s.offerTimeoutSeconds
     if (s.pendingHoldHours != null) m.pending_hold_hours = s.pendingHoldHours
     if (s.minPayout != null) m.min_payout = s.minPayout
+    if (s.messageCostPerSend != null) m.message_cost_per_send = s.messageCostPerSend
+    if (s.mapsCostPerDelivery != null) m.maps_cost_per_delivery = s.mapsCostPerDelivery
+    if (s.aiCostPerParse != null) m.ai_cost_per_parse = s.aiCostPerParse
+    if (s.publicBaseUrl != null) m.public_base_url = s.publicBaseUrl || null
     m.updated_at = new Date().toISOString()
-    check(await sb().from('platform_settings').update(m).eq('id', 1))
+    let r = await sb().from('platform_settings').update(m).eq('id', 1)
+    if (r.error && isMissingSchema(r.error)) {
+      // Colunas da 0002 ausentes: salva o restante sem elas.
+      const { message_cost_per_send: _a, maps_cost_per_delivery: _b, ai_cost_per_parse: _c, public_base_url: _d, ...legacy } = m
+      r = await sb().from('platform_settings').update(legacy).eq('id', 1)
+    }
+    check(r)
     await refetch()
   },
   async addLead(l: Omit<Lead, 'id' | 'createdAt'>) {

@@ -8,17 +8,22 @@ import { Button, Stat, Empty, ErrorText, Field, StatusBadge, Logo, act, Loading 
 import MapView, { type Pin } from '../../components/MapView'
 import {
   useDb, useSession, setDriverOnline, offersFor, acceptDelivery, declineOffer, advanceDelivery, updateDriverLocation,
-  reportOccurrence, balances, requestPayout, logout, getDb,
+  reportOccurrence, balances, requestPayout, logout, getDb, setLocationConsent, expireOffers,
 } from '../../lib/store'
+import { ext, RiskBadge } from '../shared'
 import { ACTIVE, FLOW, NEXT_ACTION, STATUS_LABEL, VEHICLE_LABEL, brl, km, dateTime, startOfDay, startOfWeek, startOfMonth, routeKm } from '../../lib/utils'
 import type { Delivery, Driver, Occurrence } from '../../lib/types'
 import DriverAuth from './DriverAuth'
 import { isDemo } from '../../lib/supabase'
 
+const hasConsent = (driver: Driver) => (driver as any).locationConsent === true
+
 export default function DriverApp() {
   const { driverId, loading } = useSession()
   const driver = useDb((d) => d.drivers.find((x) => x.id === driverId))
-  if (loading) return <Loading />
+  // Reload/URL direta: enquanto a sessão (ou o cadastro dela) não resolve,
+  // mostra loading em vez de cair na tela de login.
+  if (loading || (driverId && !driver)) return <Loading />
   if (!driver) return <DriverAuth />
 
   return (
@@ -83,9 +88,12 @@ function Waiting({ driver }: { driver: Driver }) {
 function GpsTracker({ driver }: { driver: Driver }) {
   const active = useDb((db) => db.deliveries.find((d) => d.driverId === driver.id && ACTIVE.includes(d.status)))
   const [gpsErr, setGpsErr] = useState('')
-  useSimulatedGps(driver, isDemo ? active : undefined, isDemo)
-  useRealGps(driver, !isDemo, setGpsErr)
-  if (!gpsErr || !driver.isOnline) return null
+  // Localização só com consentimento explícito E online; sem um dos dois,
+  // os hooks abaixo não registram watcher/intervalo (e o cleanup para o atual).
+  const consent = hasConsent(driver)
+  useSimulatedGps(driver, isDemo ? active : undefined, isDemo && consent)
+  useRealGps(driver, !isDemo && consent, setGpsErr)
+  if (!gpsErr || !driver.isOnline || !consent) return null
   return (
     <div className="fixed inset-x-0 top-0 z-40 mx-auto flex max-w-md items-start gap-2 bg-red-600 px-4 py-2.5 text-sm font-medium text-white">
       <MapPin size={16} className="mt-0.5 shrink-0" /> {gpsErr}
@@ -158,6 +166,41 @@ function useSimulatedGps(driver: Driver, active: Delivery | undefined, enabled: 
   }, [enabled, driver.id, driver.isOnline, target?.lat, target?.lng, target?.moving, active])
 }
 
+// ------------------------------------------------------------------ consentimento de localização
+function LocationConsentCard({ driver, onAccepted }: { driver: Driver; onAccepted?: () => void }) {
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  if (hasConsent(driver)) return null
+  return (
+    <div className="card space-y-3 border-2 border-brand-200 p-4">
+      <div className="flex items-center gap-2 font-bold"><MapPin size={18} className="text-brand-500" /> Compartilhar localização</div>
+      <p className="text-sm text-neutral-600">
+        Para receber corridas, a Escala Log precisa da sua localização em tempo real <b>apenas enquanto você estiver online</b>:
+        ela é usada para oferecer entregas próximas, mostrar seu trajeto ao estabelecimento e ao cliente e estimar o horário de chegada.
+        Ao ficar offline ou revogar o consentimento no perfil, o compartilhamento para imediatamente.
+      </p>
+      <ErrorText>{err}</ErrorText>
+      <Button
+        className="w-full"
+        disabled={busy}
+        onClick={async () => {
+          setErr('')
+          setBusy(true)
+          try {
+            await setLocationConsent(driver.id, true)
+            onAccepted?.()
+          } catch (e) {
+            setErr((e as Error).message)
+          }
+          setBusy(false)
+        }}
+      >
+        <CircleCheck size={17} /> Aceito compartilhar minha localização
+      </Button>
+    </div>
+  )
+}
+
 // ------------------------------------------------------------------ início
 function Home({ driver }: { driver: Driver }) {
   const active = useDb((db) => db.deliveries.find((d) => d.driverId === driver.id && ACTIVE.includes(d.status)))
@@ -165,6 +208,31 @@ function Home({ driver }: { driver: Driver }) {
   const businesses = useDb((db) => db.businesses)
   const today = useDb((db) => db.deliveries.filter((d) => d.driverId === driver.id && d.status === 'delivered' && (d.deliveredAt ?? 0) >= startOfDay()))
   const [err, setErr] = useState('')
+  const [pendingOnline, setPendingOnline] = useState(false)
+  const consent = hasConsent(driver)
+
+  // Ofertas direcionadas expiram no servidor/demo: varre a cada 5 s enquanto houver oferta.
+  const hasOffers = offers.length > 0
+  useEffect(() => {
+    if (!driver.isOnline || !hasOffers) return
+    const t = setInterval(() => void expireOffers().catch(() => {}), 5000)
+    return () => clearInterval(t)
+  }, [driver.isOnline, hasOffers])
+
+  async function toggleOnline() {
+    setErr('')
+    if (!driver.isOnline && !consent) {
+      // Consentimento antes de ficar online (card abaixo); aceitando, já entra online.
+      setPendingOnline(true)
+      setErr('Aceite o compartilhamento de localização para ficar online.')
+      return
+    }
+    try {
+      await setDriverOnline(driver.id, !driver.isOnline)
+    } catch (e) {
+      setErr((e as Error).message)
+    }
+  }
 
   const pins: Pin[] = []
   if (driver.lat) pins.push({ lat: driver.lat, lng: driver.lng!, kind: 'me', label: 'Você' })
@@ -184,10 +252,7 @@ function Home({ driver }: { driver: Driver }) {
           <div className="flex items-center gap-0.5 text-xs font-semibold text-neutral-500"><Star size={12} className="fill-brand-500 text-brand-500" />{driver.ratingAvg.toFixed(1)}</div>
         </div>
         <button
-          onClick={async () => {
-            setErr('')
-            try { await setDriverOnline(driver.id, !driver.isOnline) } catch (e) { setErr((e as Error).message) }
-          }}
+          onClick={toggleOnline}
           className={`flex items-center gap-2 rounded-full px-4 py-2.5 text-sm font-bold text-white shadow-lg transition ${driver.isOnline ? 'bg-emerald-600' : 'bg-ink'}`}
         >
           <Power size={16} /> {driver.isOnline ? 'Online' : 'Offline'}
@@ -197,6 +262,17 @@ function Home({ driver }: { driver: Driver }) {
 
       <div className="relative -mt-6 space-y-4 rounded-t-3xl bg-paper px-4 pb-6 pt-5">
         <ErrorText>{err}</ErrorText>
+        {!consent && (
+          <LocationConsentCard
+            driver={driver}
+            onAccepted={() => {
+              if (pendingOnline) {
+                setPendingOnline(false)
+                void setDriverOnline(driver.id, true).catch((e) => setErr((e as Error).message))
+              }
+            }}
+          />
+        )}
         <div className="grid grid-cols-3 gap-2.5">
           <Stat label="Hoje" tone="dark" value={<span className="text-xl">{brl(today.reduce((s, d) => s + d.driverPayout, 0))}</span>} />
           <Stat label="Entregas" value={today.length} />
@@ -206,7 +282,7 @@ function Home({ driver }: { driver: Driver }) {
         <div>
           <h2 className="mb-2 px-1 font-bold">Entregas disponíveis</h2>
           {!driver.isOnline ? (
-            <div className="card"><Empty icon={<Power />} title="Você está offline" text="Fique online para começar a receber ofertas de corrida na sua região." /></div>
+            <div className="card"><Empty icon={<Power />} title="Você está offline" text={consent ? 'Fique online para começar a receber ofertas de corrida na sua região.' : 'Aceite o compartilhamento de localização e fique online para receber ofertas.'} /></div>
           ) : offers.length === 0 ? (
             <div className="card"><Empty icon={<Package />} title="Procurando corridas…" text="Assim que um estabelecimento próximo solicitar uma entrega, a oferta aparece aqui." /></div>
           ) : (
@@ -230,8 +306,21 @@ function useOfferInfo(driver: Driver, delivery: Delivery) {
   })
 }
 
+function useNow(active: boolean) {
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    if (!active) return
+    const t = setInterval(() => setNow(Date.now()), 500)
+    return () => clearInterval(t)
+  }, [active])
+  return now
+}
+
 function OfferCard({ driver, delivery, compact }: { driver: Driver; delivery: Delivery; compact?: boolean }) {
   const { b, toPickup } = useOfferInfo(driver, delivery)
+  const expiresAt = ext(delivery).offerExpiresAt
+  const now = useNow(expiresAt != null)
+  const leftSec = expiresAt != null ? Math.max(0, Math.ceil((expiresAt - now) / 1000)) : null
   return (
     <div className={`card p-4 ${compact ? '' : 'shadow-none'}`}>
       <div className="flex items-start justify-between">
@@ -252,6 +341,12 @@ function OfferCard({ driver, delivery, compact }: { driver: Driver; delivery: De
         <span className="rounded-full bg-paper px-2.5 py-1">Até a loja: {km(toPickup)}</span>
         <span className="rounded-full bg-paper px-2.5 py-1">Entrega: {km(delivery.distanceKm)}</span>
         <span className="rounded-full bg-paper px-2.5 py-1">~{delivery.etaMinutes + Math.ceil(toPickup * 3)} min</span>
+        {leftSec != null && (
+          <span className={`flex items-center gap-1 rounded-full px-2.5 py-1 ${leftSec <= 10 ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-800'}`}>
+            <Clock size={12} /> expira em {leftSec}s
+          </span>
+        )}
+        <RiskBadge d={delivery} />
       </div>
       {delivery.notes && <div className="mt-3 rounded-xl bg-brand-50 px-3 py-2 text-xs text-brand-700"><b>Informações:</b> {delivery.notes}</div>}
     </div>
@@ -261,24 +356,37 @@ function OfferCard({ driver, delivery, compact }: { driver: Driver; delivery: De
 /** Oferta com prazo para responder; expira e recusa automaticamente. */
 function OfferModal({ driver, delivery }: { driver: Driver; delivery: Delivery }) {
   const { timeout } = useOfferInfo(driver, delivery)
-  const started = useRef(Date.now())
-  const [left, setLeft] = useState(timeout)
+  const expiresAt = ext(delivery).offerExpiresAt
+  const offeredAt = ext(delivery).offeredAt
+  const started = useRef(offeredAt ?? Date.now())
+  const total = expiresAt != null ? Math.max(1, Math.round((expiresAt - started.current) / 1000)) : timeout
+  const [left, setLeft] = useState(total)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   useEffect(() => {
-    const t = setInterval(() => {
-      const l = Math.max(0, timeout - Math.floor((Date.now() - started.current) / 1000))
+    const tick = () => {
+      const l =
+        expiresAt != null
+          ? Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))
+          : Math.max(0, timeout - Math.floor((Date.now() - started.current) / 1000))
       setLeft(l)
-      if (l === 0) { clearInterval(t); act(declineOffer(driver.id, delivery.id, true)) }
-    }, 250)
+      if (l === 0) {
+        clearInterval(t)
+        // Com prazo gravado, quem expira/redireciona é a lib; sem ele, recusa legada.
+        if (expiresAt != null) void expireOffers().catch(() => act(declineOffer(driver.id, delivery.id, true)))
+        else act(declineOffer(driver.id, delivery.id, true))
+      }
+    }
+    const t = setInterval(tick, 250)
+    tick()
     return () => clearInterval(t)
-  }, [timeout, driver.id, delivery.id])
+  }, [timeout, expiresAt, driver.id, delivery.id])
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-3">
       <div className="slide-up w-full max-w-md overflow-hidden rounded-3xl bg-white">
         <div className="relative h-1.5 bg-neutral-100">
-          <div className="absolute inset-y-0 left-0 bg-brand-500 transition-all" style={{ width: `${(left / timeout) * 100}%` }} />
+          <div className="absolute inset-y-0 left-0 bg-brand-500 transition-all" style={{ width: `${Math.min(100, (left / total) * 100)}%` }} />
         </div>
         <div className="flex items-center justify-between px-4 pt-4">
           <span className="rounded-full bg-brand-500 px-3 py-1 text-xs font-bold uppercase tracking-wide text-white">Nova corrida</span>
@@ -322,9 +430,10 @@ function ActiveDelivery({ driver, delivery }: { driver: Driver; delivery: Delive
       <MapView className="h-[38vh]" pins={pins} route={driver.lat ? [[driver.lat, driver.lng!], [dest.lat, dest.lng]] : undefined} />
       <div className="relative -mt-6 space-y-3 rounded-t-3xl bg-paper px-4 pb-6 pt-5">
         <div className="flex items-center justify-between">
-          <StatusBadge status={delivery.status} />
+          <span className="flex flex-wrap items-center gap-1.5"><StatusBadge status={delivery.status} /><RiskBadge d={delivery} /></span>
           <span className="text-xs font-semibold text-neutral-400">#{delivery.code}</span>
         </div>
+        <LocationConsentCard driver={driver} />
         <div className="flex gap-1">
           {FLOW.map((s, i) => <div key={s} className={`h-1.5 flex-1 rounded-full ${i <= idx ? 'bg-brand-500' : 'bg-neutral-200'}`} title={STATUS_LABEL[s]} />)}
         </div>
@@ -502,6 +611,33 @@ function Profile({ driver }: { driver: Driver }) {
           ))}
         </div>
       )}
+      <div className="card space-y-2 p-4">
+        <div className="flex items-center gap-2 font-bold"><MapPin size={16} className="text-brand-500" /> Localização</div>
+        {hasConsent(driver) ? (
+          <>
+            <p className="text-sm text-neutral-600">Compartilhamento <b>ativado</b> — sua posição é enviada apenas enquanto você estiver online.</p>
+            <Button
+              variant="outline"
+              className="w-full !text-red-600"
+              onClick={async () => {
+                try {
+                  if (driver.isOnline) await setDriverOnline(driver.id, false)
+                  await setLocationConsent(driver.id, false)
+                } catch (e) {
+                  alert((e as Error).message)
+                }
+              }}
+            >
+              Revogar consentimento
+            </Button>
+          </>
+        ) : (
+          <>
+            <p className="text-sm text-neutral-600">Compartilhamento <b>desativado</b>. Sem ele você não fica online nem recebe corridas.</p>
+            <LocationConsentCard driver={driver} />
+          </>
+        )}
+      </div>
       <Button variant="outline" className="w-full" onClick={() => act(logout('driver'))}><LogOut size={16} /> Sair</Button>
     </div>
   )

@@ -10,10 +10,30 @@
  * por chamadas supabase.from(...)/supabase.rpc(...) — a UI não precisa mudar.
  */
 import { useSyncExternalStore } from 'react'
-import type { Db, Delivery, Driver, Business, Session, Occurrence, Lead, Settings, DeliveryStatus } from './types'
+import type {
+  AdminAlert, CustomerNotification, Db, Delivery, Driver, Business, NotificationKind, ParsedOrder,
+  Session, Occurrence, Lead, Settings, DeliveryStatus,
+} from './types'
 import { uid, randCode, routeKm, ACTIVE, FLOW } from './utils'
+import { etaRangeFor, notificationTemplates, parseOrderText, scoreDriver } from './logistics'
 import { isDemo } from './supabase'
 import { remote } from './remote'
+
+export { etaRangeFor, formatEtaRange, notificationTemplates, parseOrderText, scoreDriver, stageTimestamps, trackingUrl } from './logistics'
+export type { EtaRange, StageTimestamp } from './logistics'
+
+export const DEFAULT_SETTINGS: Required<Settings> = {
+  commissionPct: 15,
+  baseFee: 6,
+  perKmFee: 1.8,
+  offerTimeoutSeconds: 30,
+  pendingHoldHours: 24,
+  minPayout: 20,
+  messageCostPerSend: 0.1,
+  mapsCostPerDelivery: 0.05,
+  aiCostPerParse: 0.02,
+  publicBaseUrl: '',
+}
 
 /** Com VITE_SUPABASE_URL/ANON_KEY definidos, as ações vão para o Supabase. */
 const R = isDemo ? null : remote
@@ -27,14 +47,7 @@ const H = 3600_000
 const D = 24 * H
 function seed(): Db {
   const now = Date.now()
-  const settings: Settings = {
-    commissionPct: 15,
-    baseFee: 6,
-    perKmFee: 1.8,
-    offerTimeoutSeconds: 30,
-    pendingHoldHours: 24,
-    minPayout: 20,
-  }
+  const settings: Settings = { ...DEFAULT_SETTINGS }
   const b1: Business = {
     id: 'biz-burger',
     name: 'Burger da Vila',
@@ -77,6 +90,8 @@ function seed(): Db {
     state: 'SP',
     password: '123456',
     isOnline: false,
+    locationConsent: true,
+    locationConsentAt: now - 30 * D,
   }
   const d1: Driver = {
     ...base,
@@ -162,10 +177,28 @@ function seed(): Db {
       declinedBy: [],
       events: [
         { status: 'searching', at: at - 35 * 60_000 },
+        { status: 'searching', kind: 'offered', at: at - 34 * 60_000 },
         { status: 'accepted', at: at - 33 * 60_000 },
+        { status: 'at_pickup', at: at - 25 * 60_000 },
+        { status: 'picked_up', at: at - 23 * 60_000 },
+        { status: 'at_dropoff', at: at - 2 * 60_000 },
         { status: 'delivered', at },
       ],
       createdAt: at - 35 * 60_000,
+      offeredAt: at - 34 * 60_000,
+      acceptedAt: at - 33 * 60_000,
+      arrivedPickupAt: at - 25 * 60_000,
+      pickedUpAt: at - 23 * 60_000,
+      arrivedDropoffAt: at - 2 * 60_000,
+      etaEarliestAt: at - 8 * 60_000,
+      etaLatestAt: at + 4 * 60_000,
+      promisedAt: at + 5 * 60_000,
+      atRisk: false,
+      delayMinutes: 0,
+      messageCost: round(4 * DEFAULT_SETTINGS.messageCostPerSend),
+      mapsCost: DEFAULT_SETTINGS.mapsCostPerDelivery,
+      aiCost: 0,
+      notifications: [],
       deliveredAt: at,
       driverRating: 5,
     })
@@ -209,6 +242,8 @@ function seed(): Db {
       { name: 'Belo Horizonte', state: 'MG', active: true },
       { name: 'Rio de Janeiro', state: 'RJ', active: false },
     ],
+    adminAlerts: [],
+    notificationLogs: [],
   }
 }
 
@@ -216,10 +251,42 @@ function seed(): Db {
 let db: Db = isDemo ? load() : emptyDb()
 const listeners = new Set<() => void>()
 
+/** Preenche defaults em dados antigos (localStorage de versões anteriores). */
+function normalizeDb(raw: Partial<Db> | null | undefined): Db {
+  const d = (raw ?? {}) as Db
+  d.version = d.version ?? 1
+  d.settings = { ...DEFAULT_SETTINGS, ...(d.settings ?? {}) }
+  d.drivers = (d.drivers ?? []).map((x) => ({ locationConsent: false, ...x }))
+  d.businesses = d.businesses ?? []
+  d.adminAlerts = d.adminAlerts ?? []
+  d.notificationLogs = d.notificationLogs ?? []
+  d.deliveries = (d.deliveries ?? []).map((x) => ({
+    atRisk: false,
+    delayMinutes: 0,
+    messageCost: 0,
+    mapsCost: 0,
+    aiCost: 0,
+    ...x,
+    declinedBy: x.declinedBy ?? [],
+    events: x.events ?? [],
+    notifications: x.notifications ?? d.notificationLogs!.filter((n) => n.deliveryId === x.id),
+  }))
+  d.occurrences = d.occurrences ?? []
+  d.wallet = d.wallet ?? []
+  d.payouts = d.payouts ?? []
+  d.leads = d.leads ?? []
+  d.cities = d.cities ?? []
+  return d
+}
+
 function load(): Db {
   try {
     const raw = localStorage.getItem(KEY)
-    if (raw) return JSON.parse(raw)
+    if (raw) {
+      const d = normalizeDb(JSON.parse(raw))
+      localStorage.setItem(KEY, JSON.stringify(d))
+      return d
+    }
   } catch {
     /* ignore */
   }
@@ -231,8 +298,9 @@ function load(): Db {
 function emptyDb(): Db {
   return {
     version: 1,
-    settings: { commissionPct: 15, baseFee: 6, perKmFee: 1.8, offerTimeoutSeconds: 30, pendingHoldHours: 24, minPayout: 20 },
+    settings: { ...DEFAULT_SETTINGS },
     drivers: [], businesses: [], deliveries: [], occurrences: [], wallet: [], payouts: [], leads: [], cities: [],
+    adminAlerts: [], notificationLogs: [],
   }
 }
 
@@ -249,7 +317,13 @@ function emit() {
 /** Lê sempre a versão mais recente (outras abas podem ter escrito). */
 function fresh(): Db {
   const raw = localStorage.getItem(KEY)
-  if (raw) db = JSON.parse(raw)
+  if (raw) {
+    try {
+      db = normalizeDb(JSON.parse(raw))
+    } catch {
+      /* mantém o espelho atual */
+    }
+  }
   return db
 }
 
@@ -361,6 +435,143 @@ function round(v: number) {
   return Math.round(v * 100) / 100
 }
 
+// ------------------------------------------------------------------ despacho demo (↔ dispatch_delivery / expire_offers)
+/** Registra notificação ao cliente (demo: status 'test', sem envio real). Dedupe por entrega+tipo. */
+function queueNotification(db: Db, delivery: Delivery, kind: NotificationKind, now = Date.now()) {
+  db.notificationLogs = db.notificationLogs ?? []
+  if (db.notificationLogs.some((n) => n.deliveryId === delivery.id && n.kind === kind)) return
+  const cost = db.settings.messageCostPerSend ?? DEFAULT_SETTINGS.messageCostPerSend
+  const log: CustomerNotification = {
+    id: uid(),
+    deliveryId: delivery.id,
+    kind,
+    channel: 'whatsapp',
+    to: delivery.customerPhone,
+    body: notificationTemplates(kind, delivery, db.settings.publicBaseUrl || undefined),
+    status: 'test',
+    cost,
+    createdAt: now,
+  }
+  db.notificationLogs.unshift(log)
+  delivery.notifications = [...(delivery.notifications ?? []), log]
+  delivery.messageCost = round((delivery.messageCost ?? 0) + cost)
+}
+
+function addAdminAlert(db: Db, delivery: Delivery, kind: string, message: string, now = Date.now()) {
+  db.adminAlerts = db.adminAlerts ?? []
+  if (db.adminAlerts.some((a) => a.deliveryId === delivery.id && a.kind === kind && !a.resolved)) return
+  const alert: AdminAlert = { id: uid(), deliveryId: delivery.id, kind, message, resolved: false, createdAt: now }
+  db.adminAlerts.unshift(alert)
+}
+
+/**
+ * Direciona a oferta ao melhor entregador online, aprovado e com consentimento
+ * de localização (menor score). Muta o Db recebido; retorna o id escolhido ou null.
+ * Sem candidato: limpa a oferta e gera alerta para o admin (dedupe).
+ */
+export function dispatchDemo(db: Db, delivery: Delivery, now = Date.now()): string | null {
+  if (delivery.status !== 'searching') return null
+  const business = db.businesses.find((b) => b.id === delivery.businessId)
+  const candidates = db.drivers
+    .filter((d) => d.isOnline && d.status === 'approved' && d.locationConsent === true && !delivery.declinedBy.includes(d.id))
+    .filter((d) => !business || d.lat == null || d.lng == null || routeKm(d.lat, d.lng, business.lat, business.lng) <= 12)
+    .map((d) => ({
+      driver: d,
+      score: scoreDriver(d, business, db.deliveries.filter((x) => x.driverId === d.id && ACTIVE.includes(x.status)).length),
+    }))
+    .sort((a, b) => a.score - b.score || b.driver.ratingAvg - a.driver.ratingAvg)
+
+  const best = candidates[0]
+  if (!best) {
+    delivery.currentOfferDriverId = undefined
+    delivery.offerExpiresAt = undefined
+    delivery.offerScore = undefined
+    const lastNoDriver = [...delivery.events].reverse().find((e) => e.kind === 'no_driver')?.at ?? 0
+    if (now - lastNoDriver > 5 * 60_000)
+      delivery.events.push({ status: 'searching', kind: 'no_driver', at: now, note: 'Nenhum entregador online com consentimento' })
+    addAdminAlert(db, delivery, 'no_driver', `Entrega #${delivery.code} sem entregador disponível`, now)
+    return null
+  }
+  delivery.currentOfferDriverId = best.driver.id
+  delivery.offerScore = best.score
+  delivery.offeredAt = now
+  delivery.offerExpiresAt = now + (db.settings.offerTimeoutSeconds || 30) * 1000
+  delivery.events.push({ status: 'searching', kind: 'offered', at: now, note: best.driver.fullName })
+  const eta = etaRangeFor(delivery, best.driver, business, now)
+  delivery.etaEarliestAt = eta.earliest
+  delivery.etaLatestAt = eta.latest
+  delivery.promisedAt = delivery.promisedAt ?? eta.promised
+  delivery.delayMinutes = eta.delayMinutes
+  delivery.atRisk = eta.atRisk
+  return best.driver.id
+}
+
+/** Expira ofertas vencidas e re-despacha; também tenta despachar entregas sem oferta. Retorna se algo mudou. */
+function expireOffersIn(db: Db, now = Date.now()): boolean {
+  let changed = false
+  for (const d of db.deliveries) {
+    if (d.status !== 'searching') continue
+    if (d.currentOfferDriverId && d.offerExpiresAt != null && d.offerExpiresAt <= now) {
+      if (!d.declinedBy.includes(d.currentOfferDriverId)) d.declinedBy.push(d.currentOfferDriverId)
+      d.events.push({ status: 'searching', kind: 'expired', at: now })
+      d.currentOfferDriverId = undefined
+      d.offerExpiresAt = undefined
+      dispatchDemo(db, d, now)
+      changed = true
+    } else if (!d.currentOfferDriverId) {
+      const lastAttempt = [...d.events].reverse().find((e) => e.kind === 'offered' || e.kind === 'no_driver')?.at ?? 0
+      if (now - lastAttempt >= (db.settings.offerTimeoutSeconds || 30) * 1000) {
+        dispatchDemo(db, d, now)
+        changed = true
+      }
+    }
+  }
+  return changed
+}
+
+/** Para a UI chamar em intervalo (ex.: a cada 5s). No Supabase chama expire_offers. */
+export async function expireOffers() {
+  if (R) return R.expireOffers()
+  const now = Date.now()
+  const cur = fresh()
+  const needs = cur.deliveries.some((d) => {
+    if (d.status !== 'searching') return false
+    if (d.currentOfferDriverId) return d.offerExpiresAt != null && d.offerExpiresAt <= now
+    const lastAttempt = [...d.events].reverse().find((e) => e.kind === 'offered' || e.kind === 'no_driver')?.at ?? 0
+    return now - lastAttempt >= (cur.settings.offerTimeoutSeconds || 30) * 1000
+  })
+  if (!needs) return false
+  let changed = false
+  commit((db) => {
+    changed = expireOffersIn(db, now)
+  })
+  return changed
+}
+export const checkOfferExpiry = expireOffers
+
+/** Re-despacha manualmente uma entrega (↔ RPC dispatch_delivery). */
+export async function dispatchDelivery(deliveryId: string) {
+  if (R) return R.dispatchDelivery(deliveryId)
+  let chosen: string | null = null
+  commit((db) => {
+    const d = db.deliveries.find((x) => x.id === deliveryId)
+    if (d) chosen = dispatchDemo(db, d)
+  })
+  return chosen
+}
+
+function refreshEta(db: Db, delivery: Delivery, now = Date.now()) {
+  const driver = db.drivers.find((d) => d.id === (delivery.driverId ?? delivery.currentOfferDriverId))
+  const business = db.businesses.find((b) => b.id === delivery.businessId)
+  const eta = etaRangeFor(delivery, driver, business, now)
+  delivery.etaEarliestAt = eta.earliest
+  delivery.etaLatestAt = eta.latest
+  delivery.promisedAt = delivery.promisedAt ?? eta.promised
+  delivery.delayMinutes = eta.delayMinutes
+  delivery.atRisk = eta.atRisk
+  return eta
+}
+
 // Entregadores ---------------------------------------------------------
 export async function registerDriver(data: Omit<Driver, 'id' | 'status' | 'isOnline' | 'ratingAvg' | 'ratingCount' | 'createdAt'>) {
   if (R) return R.registerDriver(data)
@@ -389,16 +600,63 @@ export async function setDriverOnline(id: string, online: boolean) {
     const d = db.drivers.find((x) => x.id === id)!
     if (online && d.status !== 'approved') throw new Error('Cadastro aguardando aprovação')
     d.isOnline = online
+    const now = Date.now()
+    if (online) {
+      // Novo entregador disponível: tenta despachar o que estava sem oferta.
+      for (const del of db.deliveries)
+        if (del.status === 'searching' && !del.currentOfferDriverId) dispatchDemo(db, del, now)
+    } else {
+      // Saiu: libera as ofertas que detinha para o próximo melhor. Mantém a última posição.
+      for (const del of db.deliveries)
+        if (del.status === 'searching' && del.currentOfferDriverId === id) {
+          del.currentOfferDriverId = undefined
+          del.offerExpiresAt = undefined
+          dispatchDemo(db, del, now)
+        }
+    }
+  })
+}
+
+/** Consentimento de compartilhamento de localização em tempo real. */
+export async function setLocationConsent(driverId: string, consent: boolean) {
+  if (R) return R.setLocationConsent(driverId, consent)
+  commit((db) => {
+    const d = db.drivers.find((x) => x.id === driverId)
+    if (!d) return
+    const now = Date.now()
+    d.locationConsent = consent
+    d.locationConsentAt = consent ? now : undefined
+    if (!consent) {
+      // Sem consentimento não recebe oferta direcionada: re-despacha as que detinha.
+      for (const del of db.deliveries)
+        if (del.status === 'searching' && del.currentOfferDriverId === driverId) {
+          del.currentOfferDriverId = undefined
+          del.offerExpiresAt = undefined
+          dispatchDemo(db, del, now)
+        }
+    } else if (d.isOnline) {
+      for (const del of db.deliveries)
+        if (del.status === 'searching' && !del.currentOfferDriverId) dispatchDemo(db, del, now)
+    }
   })
 }
 
 export async function updateDriverLocation(id: string, lat: number, lng: number) {
   if (R) return R.updateDriverLocation(id, lat, lng)
+  const cur = fresh().drivers.find((x) => x.id === id)
+  if (!cur || !cur.isOnline || cur.locationConsent !== true) return // sem consentimento/offline: não rastreia
   commit((db) => {
     const d = db.drivers.find((x) => x.id === id)
-    if (d) {
-      d.lat = lat
-      d.lng = lng
+    if (!d || !d.isOnline || d.locationConsent !== true) return
+    d.lat = lat
+    d.lng = lng
+    const now = Date.now()
+    for (const del of db.deliveries) {
+      const mine = del.driverId === id && ACTIVE.includes(del.status)
+      const offered = del.status === 'searching' && del.currentOfferDriverId === id
+      if (!mine && !offered) continue
+      const eta = refreshEta(db, del, now)
+      if (mine && eta.atRisk) queueNotification(db, del, 'delay', now)
     }
   })
 }
@@ -423,7 +681,10 @@ export async function setBusinessStatus(id: string, status: Business['status']) 
 // Entregas -------------------------------------------------------------
 export async function createDelivery(
   businessId: string,
-  data: Pick<Delivery, 'customerName' | 'customerPhone' | 'dropoffAddress' | 'dropoffLat' | 'dropoffLng' | 'notes' | 'orderValue' | 'paymentNote'>,
+  data: Pick<Delivery, 'customerName' | 'customerPhone' | 'dropoffAddress' | 'dropoffLat' | 'dropoffLng' | 'notes' | 'orderValue' | 'paymentNote'> & {
+    /** Custo de IA já incorrido ao interpretar o pedido (parseOrderMessage), se houver. */
+    aiCost?: number
+  },
 ) {
   if (R) return R.createDelivery(businessId, data)
   const cur = fresh()
@@ -444,17 +705,44 @@ export async function createDelivery(
     declinedBy: [],
     events: [{ status: 'searching', at: now }],
     createdAt: now,
+    atRisk: false,
+    delayMinutes: 0,
+    messageCost: 0,
+    mapsCost: cur.settings.mapsCostPerDelivery ?? DEFAULT_SETTINGS.mapsCostPerDelivery,
+    aiCost: data.aiCost ?? 0,
+    notifications: [],
   }
-  commit((db) => db.deliveries.unshift(del))
-  return del
+  const eta = etaRangeFor(del, null, b, now)
+  del.etaEarliestAt = eta.earliest
+  del.etaLatestAt = eta.latest
+  del.promisedAt = eta.promised
+  let created = del
+  commit((db) => {
+    db.deliveries.unshift(del)
+    dispatchDemo(db, del, now)
+    created = del
+  })
+  return created
 }
 
-/** Ofertas visíveis para um entregador: procurando, não recusadas e dentro do raio. */
+/**
+ * Ofertas visíveis para um entregador. Com despacho direcionado, só quem detém
+ * a oferta atual (e dentro do prazo) vê a corrida. Entregas legadas (nunca
+ * despachadas) mantêm a visibilidade antiga por raio. Expiração é preguiçosa
+ * aqui (só esconde); o re-despacho acontece em expireOffers()/accept/decline.
+ */
 export function offersFor(db: Db, driver: Driver) {
   if (!driver.isOnline || driver.status !== 'approved') return []
   if (db.deliveries.some((d) => d.driverId === driver.id && ACTIVE.includes(d.status))) return []
+  const now = Date.now()
   return db.deliveries.filter((d) => {
     if (d.status !== 'searching' || d.declinedBy.includes(driver.id)) return false
+    if (d.currentOfferDriverId) {
+      if (d.currentOfferDriverId !== driver.id) return false
+      return d.offerExpiresAt == null || d.offerExpiresAt > now
+    }
+    const dispatched = d.offeredAt != null || d.events?.some((e) => e.kind === 'offered' || e.kind === 'no_driver')
+    if (dispatched) return false // aguardando re-despacho (expireOffers)
     const b = db.businesses.find((x) => x.id === d.businessId)
     if (!b || driver.lat == null || driver.lng == null) return true
     return routeKm(driver.lat, driver.lng, b.lat, b.lng) <= 12
@@ -465,13 +753,22 @@ export async function declineOffer(driverId: string, deliveryId: string, expired
   if (R) return R.declineOffer(driverId, deliveryId, expired)
   commit((db) => {
     const d = db.deliveries.find((x) => x.id === deliveryId)
-    if (d && !d.declinedBy.includes(driverId)) d.declinedBy.push(driverId)
+    if (!d || d.status !== 'searching') return
+    if (!d.declinedBy.includes(driverId)) d.declinedBy.push(driverId)
+    if (d.currentOfferDriverId === driverId) {
+      const now = Date.now()
+      d.events.push({ status: 'searching', kind: expired ? 'expired' : 'declined', at: now })
+      d.currentOfferDriverId = undefined
+      d.offerExpiresAt = undefined
+      dispatchDemo(db, d, now) // próximo melhor
+    }
   })
 }
 
 /** Aceite atômico (↔ RPC accept_delivery). Só um entregador consegue. */
 export async function acceptDelivery(driverId: string, deliveryId: string) {
   if (R) return R.acceptDelivery(driverId, deliveryId)
+  await expireOffers() // expiração preguiçosa: re-despacha antes de validar
   return withLock(() => {
     const cur = fresh()
     const drv = cur.drivers.find((x) => x.id === driverId)!
@@ -481,11 +778,21 @@ export async function acceptDelivery(driverId: string, deliveryId: string) {
       throw new Error('Você já tem uma corrida em andamento')
     const del = cur.deliveries.find((x) => x.id === deliveryId)
     if (!del || del.status !== 'searching' || del.driverId) throw new Error('Corrida já foi aceita por outro entregador')
+    if (del.currentOfferDriverId && del.currentOfferDriverId !== driverId)
+      throw new Error('Esta oferta foi direcionada a outro entregador')
+    if (del.offerExpiresAt != null && del.offerExpiresAt <= Date.now()) throw new Error('Oferta expirada')
+    if (del.declinedBy.includes(driverId)) throw new Error('Você já recusou esta corrida')
     commit((db) => {
       const d = db.deliveries.find((x) => x.id === deliveryId)!
+      const now = Date.now()
       d.driverId = driverId
       d.status = 'accepted'
-      d.events.push({ status: 'accepted', at: Date.now() })
+      d.acceptedAt = now
+      d.currentOfferDriverId = undefined
+      d.offerExpiresAt = undefined
+      d.events.push({ status: 'accepted', at: now })
+      refreshEta(db, d, now)
+      queueNotification(db, d, 'to_store', now)
     })
   })
 }
@@ -505,8 +812,19 @@ export async function advanceDelivery(driverId: string, deliveryId: string, code
     const now = Date.now()
     d.status = next
     d.events.push({ status: next, at: now })
+    if (next === 'at_pickup') d.arrivedPickupAt = now
+    if (next === 'picked_up') d.pickedUpAt = now
+    if (next === 'at_dropoff') d.arrivedDropoffAt = now
+    if (next !== 'delivered') refreshEta(db, d, now)
+    if (next === 'to_dropoff') queueNotification(db, d, 'out_for_delivery', now)
+    if (next === 'at_dropoff') queueNotification(db, d, 'arriving', now)
     if (next === 'delivered') {
       d.deliveredAt = now
+      d.atRisk = false
+      d.delayMinutes = d.promisedAt ? Math.max(0, Math.ceil((now - d.promisedAt) / 60_000)) : 0
+      d.etaEarliestAt = now
+      d.etaLatestAt = now
+      queueNotification(db, d, 'delivered', now)
       db.wallet.push({
         id: uid(),
         driverId,
@@ -528,10 +846,19 @@ export async function cancelDelivery(deliveryId: string, reason: string) {
     throw new Error('Não é possível cancelar após a coleta')
   commit((db) => {
     const d = db.deliveries.find((x) => x.id === deliveryId)!
+    const now = Date.now()
     d.status = 'canceled'
-    d.canceledAt = Date.now()
+    d.canceledAt = now
     d.cancelReason = reason
-    d.events.push({ status: 'canceled', at: Date.now() })
+    d.currentOfferDriverId = undefined
+    d.offerExpiresAt = undefined
+    d.atRisk = false
+    d.events.push({ status: 'canceled', at: now })
+    for (const a of db.adminAlerts ?? [])
+      if (a.deliveryId === deliveryId && !a.resolved) {
+        a.resolved = true
+        a.resolvedAt = now
+      }
   })
 }
 
@@ -623,6 +950,26 @@ export async function addCity(name: string, state: string) {
 /** Rastreamento público (modo Supabase): dados limitados, via token. */
 export async function getTracking(token: string) {
   return R ? R.getTracking(token) : null
+}
+
+/**
+ * Interpreta uma mensagem de pedido (ex.: WhatsApp do cliente).
+ * Supabase: Edge Function parse-order; demo ou falha: parser local determinístico.
+ */
+export async function parseOrderMessage(text: string): Promise<ParsedOrder> {
+  if (R) return R.parseOrderMessage(text)
+  return parseOrderText(text)
+}
+
+export async function resolveAdminAlert(id: string) {
+  if (R) return R.resolveAdminAlert(id)
+  commit((db) => {
+    const a = (db.adminAlerts ?? []).find((x) => x.id === id)
+    if (a) {
+      a.resolved = true
+      a.resolvedAt = Date.now()
+    }
+  })
 }
 
 /** Código de segurança para o estabelecimento enviar ao cliente. */

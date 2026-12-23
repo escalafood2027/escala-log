@@ -3,15 +3,19 @@ import { NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom
 import { Plus, List, ChartBar, LogOut, MapPin, Copy, Check, Hourglass, Bike, Star, Package, Search, MessageCircle } from 'lucide-react'
 import { Logo, Button, Field, ErrorText, DemoHint, StatusBadge, Stat, Empty, act, Loading } from '../../components/ui'
 import MapView, { type Pin } from '../../components/MapView'
-import { useDb, useSession, loginBusiness, registerBusiness, createDelivery, cancelDelivery, logout, quote, getSecurityCode } from '../../lib/store'
+import { useDb, useSession, loginBusiness, registerBusiness, createDelivery, cancelDelivery, logout, quote, getSecurityCode, parseOrderMessage } from '../../lib/store'
+import { trackingUrl } from '../../lib/logistics'
+import { deadlineOf, etaText, ext, isAtRisk, RiskBadge, StageTimeline } from '../shared'
 import { isDemo } from '../../lib/supabase'
-import { brl, km, dateTime, time, geocode, routeKm, startOfDay, startOfMonth, ACTIVE, STATUS_LABEL, VEHICLE_LABEL } from '../../lib/utils'
-import type { Business, Delivery } from '../../lib/types'
+import { brl, km, dateTime, time, geocode, routeKm, startOfDay, startOfMonth, ACTIVE, VEHICLE_LABEL } from '../../lib/utils'
+import type { Business } from '../../lib/types'
 
 export default function BusinessApp() {
   const { businessId, loading } = useSession()
   const biz = useDb((d) => d.businesses.find((x) => x.id === businessId))
-  if (loading) return <Loading />
+  // Reload/URL direta: enquanto a sessão (ou o cadastro dela) não resolve,
+  // mostra loading em vez de cair na tela de login.
+  if (loading || (businessId && !biz)) return <Loading />
   if (!biz) return <BusinessAuth />
   return (
     <div className="mx-auto flex h-full max-w-md flex-col bg-paper md:max-w-2xl">
@@ -131,15 +135,57 @@ function NewDelivery({ biz }: { biz: Business }) {
   const [point, setPoint] = useState<{ lat: number; lng: number } | null>(null)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
-  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setF({ ...f, [k]: e.target.value })
+  // Pedido por mensagem (extração assistida; nunca cria sozinho)
+  const [msgText, setMsgText] = useState('')
+  const [extracting, setExtracting] = useState(false)
+  const [extracted, setExtracted] = useState<{ source?: string; complement?: string } | null>(null)
+  const [missing, setMissing] = useState<string[]>([])
+  const [confirmed, setConfirmed] = useState(false)
+  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
+    setF({ ...f, [k]: e.target.value })
+    if (e.target.value.trim()) setMissing((m) => m.filter((x) => x !== k))
+  }
+  const missingCls = (k: string) => (missing.includes(k) ? ' !border-red-500 !ring-1 !ring-red-300' : '')
+  const MISSING_LABEL: Record<string, string> = { customerName: 'nome do cliente', customerPhone: 'telefone do cliente', dropoffAddress: 'endereço de entrega' }
+
+  async function extract() {
+    if (!msgText.trim()) return
+    setErr('')
+    setExtracting(true)
+    try {
+      const r = await parseOrderMessage(msgText)
+      const complement = (r.complement ?? '').trim()
+      const address = [(r.address ?? '').trim(), complement].filter(Boolean).join(', ')
+      const notes = [complement ? `Complemento: ${complement}` : '', (r.notes ?? '').trim()].filter(Boolean).join(' · ')
+      setF((prev) => ({
+        ...prev,
+        customerName: r.customerName?.trim() || prev.customerName,
+        customerPhone: r.customerPhone?.trim() || prev.customerPhone,
+        dropoffAddress: address || prev.dropoffAddress,
+        notes: notes || prev.notes,
+      }))
+      const miss = (r.missing ?? []).map((m) => (m === 'address' ? 'dropoffAddress' : m))
+      if (!r.customerName?.trim() && !miss.includes('customerName')) miss.push('customerName')
+      if (!(r.address ?? '').trim() && !miss.includes('dropoffAddress')) miss.push('dropoffAddress')
+      setMissing(miss)
+      setExtracted({ source: r.source, complement: complement || undefined })
+      setConfirmed(false)
+      setPoint(null)
+      if (address) void locate(address)
+    } catch (x) {
+      setErr((x as Error).message)
+    }
+    setExtracting(false)
+  }
   const q = point ? quote(settings, Math.round(routeKm(biz.lat, biz.lng, point.lat, point.lng) * 100) / 100) : null
   const dist = point ? routeKm(biz.lat, biz.lng, point.lat, point.lng) : 0
 
-  async function locate() {
+  async function locate(addr?: string) {
+    const target = (addr ?? f.dropoffAddress).trim()
     setErr('')
-    if (!f.dropoffAddress.trim()) return
+    if (!target) return
     setBusy(true)
-    const p = await geocode(`${f.dropoffAddress}, ${biz.city} - ${biz.state}`)
+    const p = await geocode(`${target}, ${biz.city} - ${biz.state}`)
     setBusy(false)
     if (p && routeKm(biz.lat, biz.lng, p.lat, p.lng) < 40) setPoint(p)
     else {
@@ -162,6 +208,8 @@ function NewDelivery({ biz }: { biz: Business }) {
         const d = await createDelivery(biz.id, {
           ...f, dropoffLat: point.lat, dropoffLng: point.lng,
           orderValue: f.orderValue ? parseFloat(f.orderValue.replace(',', '.')) : undefined,
+          // custo de IA da extração (parser local não custa)
+          aiCost: extracted && extracted.source && extracted.source !== 'local' ? ((settings as any).aiCostPerParse ?? 0) : undefined,
         })
         nav(`/estabelecimento/entregas/${d.id}`)
       } catch (x) { setErr((x as Error).message) }
@@ -174,14 +222,36 @@ function NewDelivery({ biz }: { biz: Business }) {
       <MapView className="card h-48" pins={pins} />
 
       <div className="card space-y-3 p-4">
+        <div className="flex items-center gap-2 font-bold"><MessageCircle size={17} className="text-brand-500" /> Pedido por mensagem</div>
+        <p className="text-xs text-neutral-500">Cole a conversa com o cliente (WhatsApp etc.) e extraia os dados. Nada é criado automaticamente: confira e confirme antes de chamar o entregador.</p>
+        <textarea rows={4} className="input" placeholder={'Ex.:\nOi, quero 1 marmita\nMaria Silva, 83 99999-0000\nRua das Flores, 123, Centro, apto 42'} value={msgText} onChange={(e) => setMsgText(e.target.value)} />
+        <Button type="button" variant="dark" onClick={extract} disabled={extracting || !msgText.trim()}>
+          {extracting ? 'Extraindo…' : 'Extrair dados'}
+        </Button>
+        {extracted && (
+          <div className="space-y-2 rounded-xl bg-paper p-3 text-sm">
+            <div>Dados extraídos{extracted.source ? <> · fonte: <b>{extracted.source === 'ai' ? 'IA' : extracted.source === 'edge' ? 'IA (servidor)' : 'regras locais'}</b></> : null}. Confira os campos abaixo.</div>
+            {extracted.complement && <div className="text-neutral-600">Complemento <b>“{extracted.complement}”</b> incluído no endereço e nas informações.</div>}
+            {missing.length > 0 && (
+              <div className="font-semibold text-red-600">Faltando: {missing.map((m) => MISSING_LABEL[m] ?? m).join(', ')} — complete os campos destacados.</div>
+            )}
+            <label className="flex items-start gap-2 font-medium">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-brand-500" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+              Revisei os dados extraídos e estão corretos.
+            </label>
+          </div>
+        )}
+      </div>
+
+      <div className="card space-y-3 p-4">
         <div className="grid grid-cols-2 gap-3">
-          <Field label="Nome do cliente"><input required className="input" value={f.customerName} onChange={set('customerName')} /></Field>
-          <Field label="Telefone do cliente"><input className="input" value={f.customerPhone} onChange={set('customerPhone')} /></Field>
+          <Field label="Nome do cliente"><input required className={`input${missingCls('customerName')}`} value={f.customerName} onChange={set('customerName')} /></Field>
+          <Field label="Telefone do cliente"><input className={`input${missingCls('customerPhone')}`} value={f.customerPhone} onChange={set('customerPhone')} /></Field>
         </div>
         <Field label="Endereço de entrega">
           <div className="flex gap-2">
-            <input required className="input" placeholder="Rua, número, bairro" value={f.dropoffAddress} onChange={(e) => { set('dropoffAddress')(e); setPoint(null) }} onBlur={locate} />
-            <Button type="button" variant="dark" onClick={locate} disabled={busy}><Search size={16} /></Button>
+            <input required className={`input${missingCls('dropoffAddress')}`} placeholder="Rua, número, bairro" value={f.dropoffAddress} onChange={(e) => { set('dropoffAddress')(e); setPoint(null) }} onBlur={() => locate()} />
+            <Button type="button" variant="dark" onClick={() => locate()} disabled={busy}><Search size={16} /></Button>
           </div>
         </Field>
         <div className="grid grid-cols-2 gap-3">
@@ -206,7 +276,8 @@ function NewDelivery({ biz }: { biz: Business }) {
         </div>
       )}
       <ErrorText>{err}</ErrorText>
-      <Button size="lg" className="w-full" disabled={!point}>Chamar entregador</Button>
+      {extracted && !confirmed && <p className="text-center text-xs font-semibold text-amber-700">Confirme a revisão dos dados extraídos para liberar o envio.</p>}
+      <Button size="lg" className="w-full" disabled={!point || (!!extracted && !confirmed)}>Chamar entregador</Button>
     </form>
   )
 }
@@ -231,7 +302,13 @@ function Deliveries({ biz }: { biz: Business }) {
           <div className="flex-1">
             <div className="flex items-center gap-2"><span className="font-semibold">{d.customerName}</span><span className="text-xs text-neutral-400">#{d.code}</span></div>
             <div className="line-clamp-1 text-sm text-neutral-500">{d.dropoffAddress}</div>
-            <div className="mt-1.5"><StatusBadge status={d.status} /></div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <StatusBadge status={d.status} />
+              {d.status !== 'delivered' && d.status !== 'canceled' && (
+                <span className="text-xs font-semibold text-neutral-500">ETA {etaText(d, undefined, biz) ?? '—'}</span>
+              )}
+              <RiskBadge d={d} />
+            </div>
           </div>
           <div className="text-right">
             <div className="font-display font-bold">{brl(d.priceTotal)}</div>
@@ -251,11 +328,12 @@ function DeliveryDetail({ biz }: { biz: Business }) {
   const [copied, setCopied] = useState(false)
   const [err, setErr] = useState('')
   const [code, setCode] = useState('')
+  const publicBaseUrl = useDb((db) => (db.settings as any).publicBaseUrl as string | undefined)
   useEffect(() => {
     if (d?.id) getSecurityCode(d.id).then(setCode).catch(() => setCode(''))
   }, [d?.id])
   if (!d) return <Empty icon={<Package />} title="Entrega não encontrada" />
-  const link = `${location.origin}/rastreio/${d.trackingToken}`
+  const link = trackingUrl(d, publicBaseUrl || location.origin)
   const pins: Pin[] = [
     { lat: biz.lat, lng: biz.lng, kind: 'business', label: biz.name },
     { lat: d.dropoffLat, lng: d.dropoffLng, kind: 'customer', label: d.customerName },
@@ -267,7 +345,16 @@ function DeliveryDetail({ biz }: { biz: Business }) {
     <div className="space-y-3 p-4">
       <MapView className="card h-60" pins={pins} />
       <div className="card p-4">
-        <div className="flex items-center justify-between"><StatusBadge status={d.status} /><span className="text-xs text-neutral-400">#{d.code}</span></div>
+        <div className="flex items-center justify-between">
+          <span className="flex flex-wrap items-center gap-1.5"><StatusBadge status={d.status} /><RiskBadge d={d} /></span>
+          <span className="text-xs text-neutral-400">#{d.code}</span>
+        </div>
+        {d.status !== 'delivered' && d.status !== 'canceled' && (
+          <div className="mt-2 text-sm text-neutral-600">
+            Previsão de chegada: <b className="text-ink">{etaText(d, drv, biz) ?? '—'}</b>
+            {ext(d).promisedAt != null && <span className="text-neutral-400"> · prometido até {time(ext(d).promisedAt!)}</span>}
+          </div>
+        )}
         <div className="mt-2 font-display text-xl font-bold">{d.customerName}</div>
         <div className="text-sm text-neutral-500">{d.dropoffAddress}</div>
         <div className="mt-3 grid grid-cols-3 gap-2 text-center text-sm">
@@ -303,7 +390,7 @@ function DeliveryDetail({ biz }: { biz: Business }) {
 
       <div className="card p-4">
         <div className="mb-2 text-sm font-bold">Linha do tempo</div>
-        {d.events.map((e, i) => <div key={i} className="flex justify-between py-1 text-sm"><span>{STATUS_LABEL[e.status]}</span><span className="text-neutral-400">{time(e.at)}</span></div>)}
+        <StageTimeline d={d} showAll />
       </div>
 
       <ErrorText>{err}</ErrorText>
@@ -320,6 +407,11 @@ function Report({ biz }: { biz: Business }) {
   const done = list.filter((d) => d.status === 'delivered')
   const month = done.filter((d) => (d.deliveredAt ?? 0) >= startOfMonth())
   const today = done.filter((d) => (d.deliveredAt ?? 0) >= startOfDay())
+  const withDeadline = done.filter((d) => deadlineOf(d) != null && d.deliveredAt != null)
+  const onTimePct = withDeadline.length
+    ? Math.round((withDeadline.filter((d) => d.deliveredAt! <= deadlineOf(d)!).length / withDeadline.length) * 100)
+    : null
+  const atRiskNow = list.filter((d) => (d.status === 'searching' || ACTIVE.includes(d.status)) && isAtRisk(d)).length
   const avgMin = useMemo(() => {
     const ts = done.map((d) => ((d.deliveredAt ?? 0) - d.createdAt) / 60000).filter((x) => x > 0)
     return ts.length ? Math.round(ts.reduce((a, b) => a + b, 0) / ts.length) : 0
@@ -339,6 +431,8 @@ function Report({ biz }: { biz: Business }) {
         <Stat label="Entregas no mês" value={month.length} />
         <Stat label="Gasto no mês" tone="dark" value={brl(month.reduce((s, d) => s + d.priceTotal, 0))} />
         <Stat label="Tempo médio" value={`${avgMin} min`} />
+        <Stat label="No prazo" value={onTimePct != null ? `${onTimePct}%` : '—'} />
+        <Stat label="Em risco agora" value={atRiskNow} />
       </div>
       <div className="card p-4">
         <div className="mb-4 text-sm font-bold">Entregas concluídas — últimos 7 dias</div>

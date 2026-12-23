@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom'
 import { Bike, Store, LayoutDashboard, ArrowRight } from 'lucide-react'
-import { Logo } from '../components/ui'
+import { Logo, Loading } from '../components/ui'
+import { useSession } from '../lib/store'
 
 const OPTIONS = [
   { to: '/entregador', icon: Bike, title: 'Escala Log Driver', text: 'Sou entregador parceiro' },
@@ -9,10 +10,27 @@ const OPTIONS = [
 ]
 
 export default function Entrar() {
+  const session = useSession()
+  // Enquanto a sessão resolve (reload), não mostra a escolha/login:
+  // quem já está logado não deve "cair" de volta para a tela de entrada.
+  if (session.loading) return <Loading />
+  const current = session.admin
+    ? OPTIONS[2]
+    : session.businessId
+      ? OPTIONS[1]
+      : session.driverId
+        ? OPTIONS[0]
+        : null
   return (
     <div className="grid min-h-full place-items-center bg-ink p-5">
       <div className="w-full max-w-md">
         <div className="mb-8 text-center"><Logo dark size="lg" /></div>
+        {current && (
+          <Link to={current.to} className="mb-3 flex items-center justify-between rounded-2xl bg-brand-500 px-5 py-4 font-semibold text-white transition hover:-translate-y-0.5">
+            <span>Você já está conectado — continuar no {current.title}</span>
+            <ArrowRight />
+          </Link>
+        )}
         <div className="space-y-3">
           {OPTIONS.map((o) => (
             <Link key={o.to} to={o.to} className="card group flex items-center gap-4 p-5 transition hover:-translate-y-0.5">

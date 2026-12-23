@@ -9,7 +9,7 @@ import { Logo } from '../components/ui'
  * ⚠️ ANTES DE PUBLICAR: preencher o contato abaixo (único marcador
  * pendente). Não inventamos CNPJ, endereço nem e-mail.
  */
-export const CONTATO_PRIVACIDADE = '[A DEFINIR: e-mail de contato do responsável pelos dados]'
+export const CONTATO_PRIVACIDADE = 'escalafood@gmail.com'
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (

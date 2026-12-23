@@ -171,7 +171,7 @@ export default function Landing() {
             <p className="mt-4 text-white/70">Deixe seu contato. Avisamos assim que a Escala Log chegar aí — ou falamos com você para abrir a operação.</p>
             <div id="contato" className="mt-10 space-y-3 text-white/80">
               <div className="flex items-center gap-3"><MessageCircle size={18} className="text-brand-500" /> WhatsApp: (11) 4000-0000</div>
-              <div className="flex items-center gap-3"><Mail size={18} className="text-brand-500" /> suporte@escalalog.com.br</div>
+              <div className="flex items-center gap-3"><Mail size={18} className="text-brand-500" /> escalafood@gmail.com</div>
               <div className="flex items-center gap-3"><Phone size={18} className="text-brand-500" /> Suporte todos os dias, das 10h às 23h</div>
             </div>
           </div>

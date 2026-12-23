@@ -15,6 +15,7 @@ import { ACTIVE, FLOW, NEXT_ACTION, STATUS_LABEL, VEHICLE_LABEL, brl, km, dateTi
 import type { Delivery, Driver, Occurrence } from '../../lib/types'
 import DriverAuth from './DriverAuth'
 import { isDemo } from '../../lib/supabase'
+import { registerPushNotifications, watchDriverPosition } from '../../lib/native'
 
 const hasConsent = (driver: Driver) => (driver as any).locationConsent === true
 
@@ -101,19 +102,21 @@ function GpsTracker({ driver }: { driver: Driver }) {
   )
 }
 
-/** GPS real: envia a posição ao servidor no máximo a cada 4 s, e só se andou 15 m (ou a cada 30 s parado). */
+/**
+ * GPS real: envia a posição ao servidor no máximo a cada 4 s, e só se
+ * andou 15 m (ou a cada 30 s parado). Só roda online + consentimento
+ * (garantido pelo GpsTracker); no app nativo usa o plugin do Capacitor,
+ * na web o navigator.geolocation — ver src/lib/native.ts.
+ * Ao ficar online, também registra o aparelho para push (ofertas).
+ */
 function useRealGps(driver: Driver, enabled: boolean, onError: (m: string) => void) {
   useEffect(() => {
     if (!enabled || !driver.isOnline) return
-    if (!('geolocation' in navigator)) {
-      onError('Este aparelho não oferece localização. Use o app em um celular com GPS.')
-      return
-    }
+    void registerPushNotifications()
     let last = { lat: 0, lng: 0, at: 0 }
-    const id = navigator.geolocation.watchPosition(
-      (pos) => {
+    const watch = watchDriverPosition(
+      (lat, lng) => {
         onError('')
-        const { latitude: lat, longitude: lng } = pos.coords
         const now = Date.now()
         const movedM = last.at ? (routeKm(last.lat, last.lng, lat, lng) / 1.3) * 1000 : Infinity
         if (now - last.at < 4000) return
@@ -121,15 +124,9 @@ function useRealGps(driver: Driver, enabled: boolean, onError: (m: string) => vo
         last = { lat, lng, at: now }
         updateDriverLocation(driver.id, lat, lng).catch(() => {})
       },
-      (e) =>
-        onError(
-          e.code === e.PERMISSION_DENIED
-            ? 'Localização bloqueada. Permita o acesso à localização nas configurações do navegador para receber corridas.'
-            : 'Não foi possível obter sua localização. Verifique se o GPS está ligado.',
-        ),
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 },
+      onError,
     )
-    return () => navigator.geolocation.clearWatch(id)
+    return () => watch.stop()
   }, [driver.id, driver.isOnline, enabled, onError])
 }
 

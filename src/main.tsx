@@ -10,8 +10,10 @@ import BusinessApp from './pages/business/BusinessApp'
 import AdminApp from './pages/admin/AdminApp'
 import { isDemo } from './lib/supabase'
 import { initRemote } from './lib/remote'
+import { initNativeShell, isNative } from './lib/native'
 
 if (!isDemo) initRemote()
+void initNativeShell()
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
@@ -29,6 +31,6 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   </React.StrictMode>,
 )
 
-if ('serviceWorker' in navigator && import.meta.env.PROD) {
+if (!isNative() && 'serviceWorker' in navigator && import.meta.env.PROD) {
   navigator.serviceWorker.register('/sw.js')
 }
